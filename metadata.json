@@ -1,0 +1,6 @@
+{
+  "name": "OmniRoute - Multi-Mode Smart Journey Planner",
+  "description": "Smart journey planning with 4 specialized travel modes: Tourist, Student, Emergency, and Commuter, featuring real-time road closures, safety corridors, live accident alerts, and Google Maps routing.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
