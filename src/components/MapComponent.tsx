@@ -1,13 +1,16 @@
 /// <reference types="google.maps" />
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   Map as GoogleMap,
   AdvancedMarker,
   InfoWindow,
   useMap,
+  useAdvancedMarkerRef,
 } from '@vis.gl/react-google-maps';
-import { Coordinates, RouteOption, RoadIncident, TravelModeId, TouristAttraction, StudentSafeZone, EmergencyAmenity } from '../types.ts';
-import { AlertTriangle, ShieldCheck, Camera, Navigation, MapPin, XCircle, Info, Flame, AlertCircle } from 'lucide-react';
+import { Coordinates, RouteOption, RoadIncident, TravelModeId, TouristAttraction, LitCorridorNode, EmergencyAmenity, TrafficSegment } from '../types.ts';
+import { matchGpsToRoute } from '../services/gpsNavigationService.ts';
+import { getDistanceKm, buildTrafficSegmentsFromRoute } from '../services/routingService.ts';
+import { AlertTriangle, Camera, Navigation, MapPin, Flame, LocateFixed, LocateOff, Compass, Lightbulb } from 'lucide-react';
 
 interface MapComponentProps {
   apiKey?: string;
@@ -23,14 +26,41 @@ interface MapComponentProps {
   selectedAttraction?: TouristAttraction | null;
   onSelectAttraction?: (poi: TouristAttraction | null) => void;
   onRouteViaAttraction?: (poi: TouristAttraction) => void;
+  onRemoveAttraction?: (poi: TouristAttraction) => void;
   carPosition?: Coordinates | null;
+  gpsPosition?: Coordinates | null;
+  gpsHeading?: number | null;
+  gpsAccuracyMeters?: number | null;
+  gpsModeLabel?: string | null;
+  gpsError?: string | null;
+  isGpsTracking?: boolean;
+  followGps?: boolean;
+  isNavigating?: boolean;
+  isPinningLocation?: boolean;
+  onTogglePinLocation?: () => void;
+  onMapClickPin?: (coords: Coordinates) => void;
+  onRetryGps?: () => void;
+  onUseNetworkApproxLocation?: () => void;
+  onStartNavigation?: () => void;
+  onToggleGpsTracking?: () => void;
+  onToggleFollowGps?: () => void;
+  onDisableFollowGps?: () => void;
 }
 
 // Polyline renderer using native google.maps.Polyline within the GoogleMap context
-const GoogleMapPolyline: React.FC<{ path: Coordinates[]; color: string; weight?: number; dashed?: boolean }> = ({
+const GoogleMapPolyline: React.FC<{
+  path: Coordinates[];
+  color: string;
+  weight?: number;
+  opacity?: number;
+  zIndex?: number;
+  dashed?: boolean;
+}> = ({
   path,
   color,
   weight = 6,
+  opacity = 0.9,
+  zIndex = 1,
   dashed = false,
 }) => {
   const map = useMap('main-map') || useMap();
@@ -47,8 +77,9 @@ const GoogleMapPolyline: React.FC<{ path: Coordinates[]; color: string; weight?:
       path: path.map((p) => ({ lat: p.lat, lng: p.lng })),
       geodesic: true,
       strokeColor: color,
-      strokeOpacity: 0.9,
+      strokeOpacity: opacity,
       strokeWeight: weight,
+      zIndex,
       icons: dashed
         ? [
             {
@@ -68,28 +99,129 @@ const GoogleMapPolyline: React.FC<{ path: Coordinates[]; color: string; weight?:
         polylineRef.current.setMap(null);
       }
     };
-  }, [map, path, color, weight, dashed]);
+  }, [map, path, color, weight, opacity, zIndex, dashed]);
 
   return null;
 };
 
-// Smooth Camera Controller for the main Google Map
+// Meter-scale Google Maps blue GPS accuracy radius circle
+const GoogleMapAccuracyCircle: React.FC<{
+  center: Coordinates;
+  accuracyMeters?: number | null;
+}> = ({ center, accuracyMeters }) => {
+  const map = useMap('main-map') || useMap();
+  const circleRef = useRef<google.maps.Circle | null>(null);
+
+  useEffect(() => {
+    if (!map) return;
+    const radius = Math.min(350, Math.max(10, accuracyMeters ?? 25));
+
+    if (!circleRef.current) {
+      circleRef.current = new google.maps.Circle({
+        map,
+        center: { lat: center.lat, lng: center.lng },
+        radius,
+        fillColor: '#38bdf8',
+        fillOpacity: 0.14,
+        strokeColor: '#0ea5e9',
+        strokeOpacity: 0.45,
+        strokeWeight: 1,
+        clickable: false,
+        zIndex: 10,
+      });
+    } else {
+      circleRef.current.setCenter({ lat: center.lat, lng: center.lng });
+      circleRef.current.setRadius(radius);
+    }
+  }, [map, center.lat, center.lng, accuracyMeters]);
+
+  useEffect(() => {
+    return () => {
+      if (circleRef.current) {
+        circleRef.current.setMap(null);
+        circleRef.current = null;
+      }
+    };
+  }, []);
+
+  return null;
+};
+
+// Smooth Camera Controller for the main Google Map (supports Route Overview + Follow GPS + 3D Heading-Up)
 const MainMapCameraController: React.FC<{
   center: Coordinates;
   zoom: number;
   origin?: Coordinates | null;
   destination?: Coordinates | null;
   path?: Coordinates[];
-}> = ({ center, zoom, origin, destination, path }) => {
+  activePosition?: Coordinates | null;
+  gpsHeading?: number | null;
+  headingUp?: boolean;
+  followGps?: boolean;
+  fitOverviewTrigger?: number;
+  onDisableFollowGps?: () => void;
+}> = ({
+  center,
+  zoom,
+  origin,
+  destination,
+  path,
+  activePosition,
+  gpsHeading = null,
+  headingUp = false,
+  followGps = false,
+  fitOverviewTrigger = 0,
+  onDisableFollowGps,
+}) => {
   const map = useMap('main-map') || useMap();
+  const lastBoundsKeyRef = useRef<string>('');
+  const lastOverviewTriggerRef = useRef<number>(fitOverviewTrigger);
+  const prevHeadingUpRef = useRef<boolean>(headingUp);
 
+  // Pause auto-follow when user drags the map manually, just like Google Maps
   useEffect(() => {
     if (!map) return;
+    const listener = map.addListener('dragstart', () => {
+      if (followGps && onDisableFollowGps) {
+        onDisableFollowGps();
+      }
+    });
+    return () => {
+      listener.remove();
+    };
+  }, [map, followGps, onDisableFollowGps]);
+
+  // Fit bounds when route changes (if not actively following GPS) or when overview is requested
+  useEffect(() => {
+    if (!map) return;
+    const overviewRequested = fitOverviewTrigger !== lastOverviewTriggerRef.current;
+    lastOverviewTriggerRef.current = fitOverviewTrigger;
+
+    if (overviewRequested) {
+      try {
+        map.moveCamera({ heading: 0, tilt: 0 });
+      } catch {
+        // Ignore if vector camera not available
+      }
+    }
+
+    if (followGps && activePosition && !overviewRequested) {
+      return;
+    }
+
+    const firstPt = path && path.length > 0 ? path[0] : origin;
+    const lastPt = path && path.length > 0 ? path[path.length - 1] : destination;
+    const boundsKey = `${path?.length || 0}:${firstPt?.lat.toFixed(4)},${firstPt?.lng.toFixed(4)}->${lastPt?.lat.toFixed(4)},${lastPt?.lng.toFixed(4)}`;
+
+    if (!overviewRequested && boundsKey === lastBoundsKeyRef.current) {
+      return;
+    }
+    lastBoundsKeyRef.current = boundsKey;
 
     if (path && path.length > 1) {
       const bounds = new google.maps.LatLngBounds();
       path.forEach((p) => bounds.extend(new google.maps.LatLng(p.lat, p.lng)));
-      map.fitBounds(bounds, { top: 70, bottom: 70, left: 70, right: 70 });
+      map.fitBounds(bounds, { top: 70, bottom: 80, left: 70, right: 70 });
     } else if (origin && destination) {
       const bounds = new google.maps.LatLngBounds();
       bounds.extend(new google.maps.LatLng(origin.lat, origin.lng));
@@ -99,9 +231,157 @@ const MainMapCameraController: React.FC<{
       map.panTo(new google.maps.LatLng(center.lat, center.lng));
       map.setZoom(zoom);
     }
-  }, [map, center, zoom, origin, destination, path]);
+  }, [map, center, zoom, origin, destination, path, followGps, activePosition, fitOverviewTrigger]);
+
+  // Follow live GPS or simulated navigation position smoothly (with optional 3D heading-up view)
+  useEffect(() => {
+    if (!map || !followGps || !activePosition) {
+      prevHeadingUpRef.current = headingUp;
+      return;
+    }
+
+    const currentZoom = map.getZoom();
+    const targetZoom = typeof currentZoom === 'number' && currentZoom >= 16 ? currentZoom : 17;
+
+    if (headingUp) {
+      prevHeadingUpRef.current = true;
+      try {
+        map.moveCamera({
+          center: { lat: activePosition.lat, lng: activePosition.lng },
+          zoom: targetZoom,
+          heading: gpsHeading ?? 0,
+          tilt: 45,
+        });
+        return;
+      } catch {
+        // Fall back to standard 2D panTo if vector tilt/heading isn't active
+      }
+    }
+
+    // Only reset 3D camera tilt/heading when transitioning from 3D Heading-Up back to 2D North-Up
+    if (prevHeadingUpRef.current && !headingUp) {
+      try {
+        map.moveCamera({ heading: 0, tilt: 0 });
+      } catch {
+        // Ignore
+      }
+    }
+    prevHeadingUpRef.current = false;
+
+    map.panTo(new google.maps.LatLng(activePosition.lat, activePosition.lng));
+    if (typeof currentZoom === 'number' && currentZoom < 16) {
+      map.setZoom(17);
+    }
+  }, [map, followGps, activePosition, gpsHeading, headingUp]);
 
   return null;
+};
+
+// Smooth 60fps interpolated GPS AdvancedMarker that glides cleanly as coordinates update
+const SmoothGpsMarker: React.FC<{
+  position: Coordinates;
+  heading: number | null;
+  isGpsTracking: boolean;
+}> = ({ position, heading, isGpsTracking }) => {
+  const [markerRef, marker] = useAdvancedMarkerRef();
+  const initialPosRef = useRef<Coordinates>(position);
+  const renderedPosRef = useRef<Coordinates>(position);
+  const rafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!marker) return;
+
+    const start = { ...renderedPosRef.current };
+    const target = { lat: position.lat, lng: position.lng };
+    const distKm = getDistanceKm(start, target);
+
+    if (rafRef.current !== null) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
+    }
+
+    // Snap immediately if jump is huge (>= 2 km) or practically zero
+    if (distKm >= 2 || distKm < 0.0001) {
+      renderedPosRef.current = target;
+      marker.position = target;
+      return;
+    }
+
+    const durationMs = 420;
+    const startTime = performance.now();
+
+    const step = (now: number) => {
+      const elapsed = now - startTime;
+      const t = Math.min(1, elapsed / durationMs);
+      const eased = 1 - Math.pow(1 - t, 3); // easeOutCubic
+
+      const nextPos: Coordinates = {
+        lat: start.lat + (target.lat - start.lat) * eased,
+        lng: start.lng + (target.lng - start.lng) * eased,
+      };
+      renderedPosRef.current = nextPos;
+      marker.position = nextPos;
+
+      if (t < 1) {
+        rafRef.current = requestAnimationFrame(step);
+      } else {
+        renderedPosRef.current = target;
+        rafRef.current = null;
+      }
+    };
+
+    rafRef.current = requestAnimationFrame(step);
+
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [marker, position.lat, position.lng]);
+
+  return (
+    <AdvancedMarker
+      ref={markerRef}
+      position={initialPosRef.current}
+      title={isGpsTracking ? 'Your Live GPS Position' : 'Simulated Vehicle'}
+      zIndex={999}
+    >
+      <div className="relative flex items-center justify-center w-14 h-14 pointer-events-none">
+        {/* Accuracy / live pulse ring */}
+        <div className="absolute w-12 h-12 rounded-full bg-sky-400/25 border border-sky-400/40 animate-ping" />
+        <div className="absolute w-10 h-10 rounded-full bg-sky-500/20 border border-sky-400/40" />
+
+        {/* Directional heading beam + arrow when heading is known */}
+        {heading !== null && heading !== undefined ? (
+          <div
+            className="relative flex items-center justify-center w-10 h-10 transition-transform duration-300"
+            style={{ transform: `rotate(${Math.round(heading)}deg)` }}
+          >
+            {/* Heading cone */}
+            <div
+              className="absolute -top-2.5 w-6 h-5 opacity-75"
+              style={{
+                background: 'linear-gradient(to top, rgba(14,165,233,0.7), rgba(14,165,233,0))',
+                clipPath: 'polygon(50% 0%, 100% 100%, 0% 100%)',
+              }}
+            />
+            {/* Navigation arrow puck */}
+            <div className="w-7 h-7 rounded-full bg-sky-500 border-[3px] border-white shadow-xl flex items-center justify-center text-white">
+              <svg viewBox="0 0 24 24" className="w-3.5 h-3.5 fill-current">
+                <path d="M12 2L4.5 20.29l.71.71L12 18l6.79 3 .71-.71z" />
+              </svg>
+            </div>
+          </div>
+        ) : (
+          /* Stationary / Non-directional blue GPS dot */
+          <div className="w-6 h-6 rounded-full bg-sky-500 border-[3px] border-white shadow-xl flex items-center justify-center">
+            <div className="w-2 h-2 rounded-full bg-white" />
+          </div>
+        )}
+      </div>
+    </AdvancedMarker>
+  );
 };
 
 // Fallback Interactive Canvas Vector Map when Google Maps JS API key is absent or loading
@@ -113,12 +393,15 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
   incidents,
   mode,
   carPosition,
+  gpsPosition,
   onMarkerClick,
 }) => {
+  const trackerPos = gpsPosition || carPosition;
   // Compute dynamic bounding box for any coordinates worldwide
   const allPoints: Coordinates[] = [];
   if (origin) allPoints.push(origin);
   if (destination) allPoints.push(destination);
+  if (trackerPos) allPoints.push(trackerPos);
   if (selectedRoute?.path) allPoints.push(...selectedRoute.path);
   incidents.forEach((i) => allPoints.push(i.coords));
 
@@ -204,46 +487,69 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
           fill="none"
         />
 
-        {/* Selected Route Polyline */}
-        {svgPathData && (
-          <>
-            {/* Outer glow */}
-            <path
-              d={svgPathData}
-              fill="none"
-              stroke={
-                mode === 'tourist'
-                  ? '#f59e0b'
-                  : mode === 'student'
-                  ? '#6366f1'
-                  : mode === 'emergency'
-                  ? '#ef4444'
-                  : '#10b981'
-              }
-              strokeWidth="12"
-              strokeOpacity="0.3"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-            {/* Main line */}
-            <path
-              d={svgPathData}
-              fill="none"
-              stroke={
-                mode === 'tourist'
-                  ? '#f59e0b'
-                  : mode === 'student'
-                  ? '#6366f1'
-                  : mode === 'emergency'
-                  ? '#ef4444'
-                  : '#10b981'
-              }
-              strokeWidth="5"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </>
-        )}
+        {/* Selected Route Polyline (Color-coded Traffic: Red = Heavy, Yellow = Lesser, Green = No Traffic) */}
+        {svgPathData && (() => {
+          const canvasSegments = selectedRoute
+            ? buildTrafficSegmentsFromRoute(
+                selectedRoute.path,
+                selectedRoute.clearTrafficPercent,
+                selectedRoute.trafficLevel,
+                selectedRoute.trafficSegments
+              )
+            : [];
+
+          return (
+            <>
+              {/* Outer dark casing */}
+              <path
+                d={svgPathData}
+                fill="none"
+                stroke="#0f172a"
+                strokeWidth="11"
+                strokeOpacity="0.85"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+              {canvasSegments.length > 0 ? (
+                canvasSegments.map((seg, idx) => {
+                  if (seg.path.length < 2) return null;
+                  const segD = seg.path
+                    .map((p, i) => {
+                      const pt = project(p);
+                      return `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`;
+                    })
+                    .join(' ');
+                  const segColor =
+                    seg.speed === 'TRAFFIC_JAM'
+                      ? '#ef4444'
+                      : seg.speed === 'SLOW'
+                      ? '#facc15'
+                      : '#22c55e';
+                  return (
+                    <path
+                      key={`canvas-tseg-${idx}`}
+                      d={segD}
+                      fill="none"
+                      stroke={segColor}
+                      strokeWidth="5.5"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  );
+                })
+              ) : (
+                <path
+                  d={svgPathData}
+                  fill="none"
+                  stroke="#22c55e"
+                  strokeWidth="5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              )}
+            </>
+          );
+        })()}
 
         {/* Road Incident Markers on Canvas */}
         {incidents.map((inc) => {
@@ -276,9 +582,9 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
           );
         })}
 
-        {/* Tourist Attractions Pins on Canvas */}
+        {/* Selected Tourist Attractions Pins on Canvas */}
         {mode === 'tourist' &&
-          selectedRoute?.touristAttractions?.map((poi) => {
+          selectedRoute?.touristAttractions?.map((poi, idx) => {
             const pt = project(poi.coords);
             return (
               <g
@@ -287,28 +593,28 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
                 className="cursor-pointer group"
                 onClick={() => onMarkerClick(poi, 'attraction')}
               >
-                <circle r="10" fill="#d97706" stroke="#ffffff" strokeWidth="1.5" />
-                <text x="0" y="3.5" textAnchor="middle" fill="#ffffff" fontSize="8" fontWeight="bold">
-                  ★
+                <circle r="11" fill="#d97706" stroke="#ffffff" strokeWidth="1.75" />
+                <text x="0" y="3.5" textAnchor="middle" fill="#ffffff" fontSize="9" fontWeight="bold">
+                  {poi.stopOrder ?? idx + 1}
                 </text>
               </g>
             );
           })}
 
-        {/* Student Safe Zones Pins on Canvas */}
-        {mode === 'student' &&
-          selectedRoute?.safeZones?.map((sz) => {
-            const pt = project(sz.coords);
+        {/* Commuter Well-Lit Corridor Pins on Canvas */}
+        {mode === 'commuter' &&
+          selectedRoute?.litCorridors?.map((node) => {
+            const pt = project(node.coords);
             return (
               <g
-                key={sz.id}
+                key={node.id}
                 transform={`translate(${pt.x}, ${pt.y})`}
                 className="cursor-pointer"
-                onClick={() => onMarkerClick(sz, 'safezone')}
+                onClick={() => onMarkerClick(node, 'litcorridor')}
               >
-                <circle r="9" fill="#4f46e5" stroke="#ffffff" strokeWidth="1.5" />
-                <text x="0" y="3" textAnchor="middle" fill="#ffffff" fontSize="7" fontWeight="bold">
-                  🛡️
+                <circle r="9" fill="#059669" stroke="#ffffff" strokeWidth="1.5" />
+                <text x="0" y="3" textAnchor="middle" fill="#ffffff" fontSize="8" fontWeight="bold">
+                  💡
                 </text>
               </g>
             );
@@ -355,11 +661,11 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
           </g>
         )}
 
-        {/* Animated Simulated Vehicle Position */}
-        {carPosition && (
-          <g transform={`translate(${project(carPosition).x}, ${project(carPosition).y})`}>
-            <circle r="12" fill="#38bdf8" fillOpacity="0.4" className="animate-ping" />
-            <circle r="8" fill="#0284c7" stroke="#ffffff" strokeWidth="2" />
+        {/* Animated Live GPS / Simulated Vehicle Position */}
+        {trackerPos && (
+          <g transform={`translate(${project(trackerPos).x}, ${project(trackerPos).y})`}>
+            <circle r="15" fill="#38bdf8" fillOpacity="0.35" className="animate-ping" />
+            <circle r="9" fill="#0284c7" stroke="#ffffff" strokeWidth="2.5" />
             <circle r="3" fill="#ffffff" />
           </g>
         )}
@@ -382,20 +688,28 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
           </div>
           <div className="flex items-center gap-1.5">
             <span className="w-2.5 h-2.5 rounded-full bg-red-600"></span>
-            <span>Road Closure</span>
+            <span>Heavy Jam</span>
           </div>
           <div className="flex items-center gap-1.5">
-            <span className="w-2.5 h-2.5 rounded-full bg-orange-500"></span>
-            <span>Live Collision</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-amber-500"></span>
+            <span>Slowdown</span>
+          </div>
+          <div className="flex items-center gap-1.5 col-span-2 pt-1 mt-0.5 border-t border-slate-800">
+            <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
+            <span>No Traffic</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 ml-2"></span>
+            <span>Lesser</span>
+            <span className="w-2.5 h-2.5 rounded-full bg-red-500 ml-2"></span>
+            <span>Heavy</span>
           </div>
           {mode === 'tourist' && (
             <div className="flex items-center gap-1.5 col-span-2 text-amber-400">
-              <Camera className="w-3 h-3" /> <span>Tourist Landmarks</span>
+              <Camera className="w-3 h-3" /> <span>Selected Tourist Stops</span>
             </div>
           )}
-          {mode === 'student' && (
-            <div className="flex items-center gap-1.5 col-span-2 text-indigo-400">
-              <ShieldCheck className="w-3 h-3" /> <span>Safe Lit Corridors</span>
+          {mode === 'commuter' && (
+            <div className="flex items-center gap-1.5 col-span-2 text-emerald-400">
+              <Lightbulb className="w-3 h-3" /> <span>Cost-Effective Well-Lit Corridors</span>
             </div>
           )}
           {mode === 'emergency' && (
@@ -456,9 +770,95 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
     incidents,
     mode,
     carPosition,
+    gpsPosition,
+    gpsHeading,
+    gpsAccuracyMeters,
+    gpsModeLabel,
+    gpsError,
+    isGpsTracking = false,
+    followGps = false,
+    isNavigating = false,
+    isPinningLocation = false,
+    onTogglePinLocation,
+    onMapClickPin,
+    onRetryGps,
+    onUseNetworkApproxLocation,
+    onStartNavigation,
+    onToggleGpsTracking,
+    onToggleFollowGps,
+    onDisableFollowGps,
     onSelectIncident,
+    selectedAttraction,
     onSelectAttraction,
   } = props;
+
+  const activeTrackerPos = carPosition || gpsPosition || null;
+  const [fitOverviewTrigger, setFitOverviewTrigger] = useState(0);
+  const [headingUp, setHeadingUp] = useState(false);
+
+  const effectiveTrafficSegments = useMemo(() => {
+    if (!selectedRoute?.path || selectedRoute.path.length < 2) return [];
+    return buildTrafficSegmentsFromRoute(
+      selectedRoute.path,
+      selectedRoute.clearTrafficPercent,
+      selectedRoute.trafficLevel,
+      selectedRoute.trafficSegments
+    );
+  }, [selectedRoute]);
+
+  const splitPolyline = useMemo(() => {
+    if (
+      !isNavigating ||
+      !activeTrackerPos ||
+      !selectedRoute?.path ||
+      selectedRoute.path.length < 2
+    ) {
+      return null;
+    }
+    const match = matchGpsToRoute(activeTrackerPos, selectedRoute.path, selectedRoute.steps || []);
+    if (match.distanceToRouteMeters > 120) return null;
+
+    const traveled = [
+      ...selectedRoute.path.slice(0, match.nearestSegmentIdx + 1),
+      match.snappedCoords,
+    ];
+    const remaining = [
+      match.snappedCoords,
+      ...selectedRoute.path.slice(match.nearestSegmentIdx + 1),
+    ];
+
+    // Slice traffic segments from snappedCoords onward so ahead route retains Green/Yellow/Red traffic colors
+    let remainingTrafficSegments: TrafficSegment[] = [];
+    if (effectiveTrafficSegments.length > 0) {
+      let bestSegIdx = 0;
+      let bestPtIdx = 0;
+      let bestDist = Infinity;
+      effectiveTrafficSegments.forEach((seg, sIdx) => {
+        seg.path.forEach((pt, pIdx) => {
+          const d = getDistanceKm(match.snappedCoords, pt);
+          if (d < bestDist) {
+            bestDist = d;
+            bestSegIdx = sIdx;
+            bestPtIdx = pIdx;
+          }
+        });
+      });
+
+      const firstSlicedPath = [
+        match.snappedCoords,
+        ...effectiveTrafficSegments[bestSegIdx].path.slice(bestPtIdx + 1),
+      ];
+      if (firstSlicedPath.length >= 2) {
+        remainingTrafficSegments.push({
+          speed: effectiveTrafficSegments[bestSegIdx].speed,
+          path: firstSlicedPath,
+        });
+      }
+      remainingTrafficSegments.push(...effectiveTrafficSegments.slice(bestSegIdx + 1));
+    }
+
+    return { traveled, remaining, remainingTrafficSegments };
+  }, [isNavigating, activeTrackerPos, selectedRoute, effectiveTrafficSegments]);
 
   const [activeInfoWindow, setActiveInfoWindow] = useState<{
     position: Coordinates;
@@ -472,7 +872,31 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
     rawPoi?: TouristAttraction;
   } | null>(null);
 
-  const [mapError, setMapError] = useState(false);
+  const [mapError] = useState(false);
+
+  useEffect(() => {
+    if (!selectedAttraction) {
+      setActiveInfoWindow((prev) => (prev?.rawPoi ? null : prev));
+      return;
+    }
+    const ratingBadge =
+      typeof selectedAttraction.rating === 'number'
+        ? `${selectedAttraction.rating.toFixed(1)} ★${typeof selectedAttraction.reviewsCount === 'number' ? ` (${selectedAttraction.reviewsCount.toLocaleString()})` : ''}`
+        : undefined;
+    const routeProgressText =
+      selectedAttraction.onRouteKm !== undefined ? ` • ${selectedAttraction.onRouteKm} km along route` : '';
+    setActiveInfoWindow({
+      position: selectedAttraction.coords,
+      title: selectedAttraction.name,
+      description: `${selectedAttraction.description} (Stay: ~${selectedAttraction.suggestedStayMinutes} mins${routeProgressText})`,
+      category: `${getTouristIcon(selectedAttraction.category)} ${selectedAttraction.category.toUpperCase()}`,
+      badge: ratingBadge,
+      photoUrl: selectedAttraction.photoUrl,
+      highlights: selectedAttraction.highlights,
+      suggestedStay: selectedAttraction.suggestedStayMinutes,
+      rawPoi: selectedAttraction,
+    });
+  }, [selectedAttraction]);
 
   const handleMarkerClick = (item: any, type: string) => {
     if (type === 'incident') {
@@ -485,26 +909,31 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
       });
       if (onSelectIncident) onSelectIncident(item);
     } else if (type === 'attraction') {
+      const ratingBadge =
+        typeof item.rating === 'number'
+          ? `${item.rating.toFixed(1)} ★${typeof item.reviewsCount === 'number' ? ` (${item.reviewsCount.toLocaleString()})` : ''}`
+          : undefined;
+      const routeProgressText =
+        item.onRouteKm !== undefined ? ` • ${item.onRouteKm} km along route` : '';
       setActiveInfoWindow({
         position: item.coords,
         title: item.name,
-        description: `${item.description} (Suggested stay: ~${item.suggestedStayMinutes} mins)`,
+        description: `${item.description} (Stay: ~${item.suggestedStayMinutes} mins${routeProgressText})`,
         category: `${getTouristIcon(item.category)} ${item.category.toUpperCase()}`,
-        badge: `${item.rating} ★`,
+        badge: ratingBadge,
         photoUrl: item.photoUrl,
         highlights: item.highlights,
         suggestedStay: item.suggestedStayMinutes,
         rawPoi: item,
       });
       if (onSelectAttraction) onSelectAttraction(item);
-    }
- else if (type === 'safezone') {
+    } else if (type === 'litcorridor') {
       setActiveInfoWindow({
         position: item.coords,
         title: item.name,
-        description: `Campus Safety Zone: ${item.lightingStatus}. Patrol Active: ${item.patrolActive ? 'Yes' : 'On Call'}`,
-        category: 'STUDENT SAFETY',
-        badge: 'PATROLLED',
+        description: `Cost-Effective Commuter Corridor: ${item.lightingStatus} street illumination & least-congested flow monitoring.`,
+        category: 'WELL-LIT CORRIDOR',
+        badge: 'LED LIT • ECO FLOW',
       });
     } else if (type === 'emergency') {
       setActiveInfoWindow({
@@ -517,19 +946,10 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
     }
   };
 
-  const routeStrokeColor =
-    mode === 'tourist'
-      ? '#f59e0b'
-      : mode === 'student'
-      ? '#6366f1'
-      : mode === 'emergency'
-      ? '#ef4444'
-      : '#10b981';
-
   // Render full Google Maps Platform experience
   if (!mapError) {
     return (
-      <div className="relative w-full h-full min-h-[480px] bg-slate-900 overflow-hidden">
+      <div className={`relative w-full h-full min-h-[480px] bg-slate-900 overflow-hidden ${isPinningLocation ? 'cursor-crosshair' : ''}`}>
         <GoogleMap
           id="main-map"
           style={{ width: '100%', height: '100%' }}
@@ -538,16 +958,30 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
           gestureHandling={'greedy'}
           disableDefaultUI={false}
           mapId="DEMO_MAP_ID"
+          onClick={(e) => {
+            if (isPinningLocation && e.detail.latLng && onMapClickPin) {
+              onMapClickPin({
+                lat: e.detail.latLng.lat,
+                lng: e.detail.latLng.lng,
+              });
+            }
+          }}
           // Required attribution per Google Maps Platform instructions
           internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         >
-          {/* Main Map Camera Controller to dynamically fit route and origin/destination */}
+          {/* Main Map Camera Controller to dynamically fit route or follow live GPS */}
           <MainMapCameraController
             center={center}
             zoom={zoom}
             origin={origin}
             destination={destination}
             path={selectedRoute?.path}
+            activePosition={activeTrackerPos}
+            gpsHeading={gpsHeading}
+            headingUp={headingUp && isNavigating}
+            followGps={followGps}
+            fitOverviewTrigger={fitOverviewTrigger}
+            onDisableFollowGps={onDisableFollowGps}
           />
             {/* Origin Marker */}
             {origin && (
@@ -573,8 +1007,9 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
               </AdvancedMarker>
             )}
 
-            {/* Road Closures & Incidents */}
+            {/* Live Route Traffic Bottlenecks */}
             {incidents.map((incident) => {
+              const isLiveTrafficSeg = incident.id.startsWith('live-seg-');
               const isClosure = incident.type === 'closure';
               const isAccident = incident.type === 'accident';
               return (
@@ -590,49 +1025,66 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                         isClosure ? 'bg-red-600' : isAccident ? 'bg-orange-600' : 'bg-amber-600'
                       }`}
                     >
-                      <span>{isClosure ? '⛔ Closure' : isAccident ? '💥 Crash' : '⚠️ Hazard'}</span>
+                      <span>
+                        {isLiveTrafficSeg
+                          ? isClosure
+                            ? '🔴 Heavy Jam'
+                            : '🟡 Slowdown'
+                          : isClosure
+                          ? '⛔ Closure'
+                          : isAccident
+                          ? '💥 Crash'
+                          : '⚠️ Hazard'}
+                      </span>
                     </div>
                   </div>
                 </AdvancedMarker>
               );
             })}
 
-            {/* Tourist Mode Attraction Pins with distinct category icons */}
+            {/* Tourist Mode Attraction Pins: STRICTLY ONLY Selected Tour Stops */}
             {mode === 'tourist' &&
-              selectedRoute?.touristAttractions?.map((poi) => (
-                <AdvancedMarker
-                  key={poi.id}
-                  position={poi.coords}
-                  title={`${poi.name} (${poi.category})`}
-                  onClick={() => handleMarkerClick(poi, 'attraction')}
-                >
-                  <div className="cursor-pointer group flex flex-col items-center">
-                    <div
-                      className={`w-9 h-9 rounded-2xl ${getTouristBg(
-                        poi.category
-                      )} border-2 border-white shadow-xl flex items-center justify-center text-sm group-hover:scale-125 transition-transform`}
-                    >
-                      <span>{getTouristIcon(poi.category)}</span>
+              selectedRoute?.touristAttractions?.map((poi, idx) => {
+                const stopNum = poi.stopOrder ?? idx + 1;
+                return (
+                  <AdvancedMarker
+                    key={poi.id}
+                    position={poi.coords}
+                    title={`Stop #${stopNum}: ${poi.name} (${poi.category})`}
+                    zIndex={70}
+                    onClick={() => handleMarkerClick(poi, 'attraction')}
+                  >
+                    <div className="cursor-pointer group flex flex-col items-center">
+                      <div
+                        className={`relative w-9 h-9 rounded-2xl ${getTouristBg(
+                          poi.category
+                        )} border-2 border-white shadow-xl flex items-center justify-center text-sm group-hover:scale-125 transition-transform`}
+                      >
+                        <span>{getTouristIcon(poi.category)}</span>
+                        <span className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-amber-400 text-slate-950 font-black text-[9px] flex items-center justify-center border border-white shadow">
+                          {stopNum}
+                        </span>
+                      </div>
+                      <span className="text-[10px] bg-slate-900/95 text-amber-200 px-2 py-0.5 rounded-md border border-amber-500/40 whitespace-nowrap mt-1 font-semibold shadow-md">
+                        {stopNum}. {poi.name.split(' ').slice(0, 2).join(' ')}
+                      </span>
                     </div>
-                    <span className="text-[10px] bg-slate-900/95 text-amber-200 px-2 py-0.5 rounded-md border border-amber-500/40 whitespace-nowrap mt-1 font-semibold shadow-md">
-                      {poi.name.split(' ').slice(0, 2).join(' ')}
-                    </span>
-                  </div>
-                </AdvancedMarker>
-              ))}
+                  </AdvancedMarker>
+                );
+              })}
 
-            {/* Student Mode Safe Zones */}
-            {mode === 'student' &&
-              selectedRoute?.safeZones?.map((sz) => (
+            {/* Commuter Mode Well-Lit Corridor Checkpoints */}
+            {mode === 'commuter' &&
+              selectedRoute?.litCorridors?.map((node) => (
                 <AdvancedMarker
-                  key={sz.id}
-                  position={sz.coords}
-                  title={sz.name}
-                  onClick={() => handleMarkerClick(sz, 'safezone')}
+                  key={node.id}
+                  position={node.coords}
+                  title={`${node.name} (${node.lightingStatus})`}
+                  onClick={() => handleMarkerClick(node, 'litcorridor')}
                 >
                   <div className="cursor-pointer group flex flex-col items-center">
-                    <div className="w-7 h-7 rounded-full bg-indigo-600 border-2 border-white shadow-lg flex items-center justify-center text-white group-hover:scale-110 transition-transform">
-                      <ShieldCheck className="w-3.5 h-3.5" />
+                    <div className="w-7 h-7 rounded-full bg-emerald-600 border-2 border-white shadow-lg flex items-center justify-center text-amber-200 group-hover:scale-110 transition-transform">
+                      <Lightbulb className="w-3.5 h-3.5" />
                     </div>
                   </div>
                 </AdvancedMarker>
@@ -655,16 +1107,113 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                 </AdvancedMarker>
               ))}
 
-            {/* Render route polyline */}
+            {/* Render route polyline colored by live traffic (Red = Heavy, Yellow = Lesser, Green = No Traffic) */}
             {selectedRoute && selectedRoute.path.length > 1 && (
-              <GoogleMapPolyline path={selectedRoute.path} color={routeStrokeColor} weight={6} />
+              splitPolyline ? (
+                <>
+                  {splitPolyline.traveled.length > 1 && (
+                    <GoogleMapPolyline
+                      path={splitPolyline.traveled}
+                      color="#64748b"
+                      weight={5}
+                      opacity={0.7}
+                      zIndex={1}
+                    />
+                  )}
+                  {splitPolyline.remaining.length > 1 && (
+                    <>
+                      <GoogleMapPolyline
+                        path={splitPolyline.remaining}
+                        color="#0f172a"
+                        weight={9}
+                        opacity={0.85}
+                        zIndex={2}
+                      />
+                      {splitPolyline.remainingTrafficSegments.length > 0 ? (
+                        splitPolyline.remainingTrafficSegments.map((seg, idx) => (
+                          <GoogleMapPolyline
+                            key={`rem-tseg-${idx}`}
+                            path={seg.path}
+                            color={
+                              seg.speed === 'TRAFFIC_JAM'
+                                ? '#ef4444'
+                                : seg.speed === 'SLOW'
+                                ? '#facc15'
+                                : '#22c55e'
+                            }
+                            weight={6}
+                            opacity={0.96}
+                            zIndex={3 + idx}
+                          />
+                        ))
+                      ) : (
+                        <GoogleMapPolyline
+                          path={splitPolyline.remaining}
+                          color="#22c55e"
+                          weight={6}
+                          opacity={0.95}
+                          zIndex={3}
+                        />
+                      )}
+                    </>
+                  )}
+                </>
+              ) : effectiveTrafficSegments.length > 0 ? (
+                <>
+                  <GoogleMapPolyline path={selectedRoute.path} color="#0f172a" weight={9} opacity={0.85} zIndex={1} />
+                  {effectiveTrafficSegments.map((seg, idx) => (
+                    <GoogleMapPolyline
+                      key={`tseg-${idx}`}
+                      path={seg.path}
+                      color={
+                        seg.speed === 'TRAFFIC_JAM'
+                          ? '#ef4444'
+                          : seg.speed === 'SLOW'
+                          ? '#facc15'
+                          : '#22c55e'
+                      }
+                      weight={6}
+                      opacity={0.96}
+                      zIndex={2 + idx}
+                    />
+                  ))}
+                </>
+              ) : (
+                <GoogleMapPolyline
+                  path={selectedRoute.path}
+                  color="#22c55e"
+                  weight={6}
+                />
+              )
+            )}
+
+            {/* Real-scale GPS Accuracy Halo Circle */}
+            {gpsPosition && isGpsTracking && (
+              <GoogleMapAccuracyCircle
+                center={gpsPosition}
+                accuracyMeters={gpsAccuracyMeters}
+              />
+            )}
+
+            {/* Real-Time GPS / Live Navigation Blue Location Puck with Smooth 60fps Interpolation */}
+            {activeTrackerPos && (
+              <SmoothGpsMarker
+                position={activeTrackerPos}
+                heading={gpsHeading ?? null}
+                isGpsTracking={isGpsTracking}
+              />
             )}
 
             {/* InfoWindow on click */}
             {activeInfoWindow && (
               <InfoWindow
                 position={activeInfoWindow.position}
-                onCloseClick={() => setActiveInfoWindow(null)}
+                onCloseClick={() => {
+                  if (activeInfoWindow.rawPoi && onSelectAttraction) {
+                    onSelectAttraction(null);
+                  }
+                  setActiveInfoWindow(null);
+                }}
               >
                 <div className="p-1 max-w-[260px] text-slate-900">
                   {activeInfoWindow.photoUrl && (
@@ -702,21 +1251,251 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                       ))}
                     </div>
                   )}
-                  {activeInfoWindow.rawPoi && props.onRouteViaAttraction && (
-                    <button
-                      onClick={() => {
-                        props.onRouteViaAttraction?.(activeInfoWindow.rawPoi!);
-                        setActiveInfoWindow(null);
-                      }}
-                      className="w-full py-1.5 px-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg text-xs flex items-center justify-center gap-1.5 shadow transition-colors cursor-pointer mt-1"
-                    >
-                      <span>★ Route Via This Spot</span>
-                    </button>
+                  {activeInfoWindow.rawPoi && (props.onRemoveAttraction || props.onRouteViaAttraction) && (
+                    <div className="flex items-center gap-1.5 mt-1">
+                      {props.onRemoveAttraction && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            props.onRemoveAttraction?.(activeInfoWindow.rawPoi!);
+                            setActiveInfoWindow(null);
+                          }}
+                          className="flex-1 py-1.5 px-2 bg-rose-600 hover:bg-rose-500 text-white font-bold rounded-lg text-[11px] flex items-center justify-center gap-1 shadow transition-colors cursor-pointer"
+                        >
+                          <span>✕ Deselect Spot</span>
+                        </button>
+                      )}
+                      {props.onRouteViaAttraction && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            props.onRouteViaAttraction?.(activeInfoWindow.rawPoi!);
+                            setActiveInfoWindow(null);
+                          }}
+                          className="py-1.5 px-2 bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold rounded-lg text-[11px] flex items-center justify-center gap-1 shadow transition-colors cursor-pointer"
+                          title="Select only this spot & find easiest route"
+                        >
+                          <span>★ Only This</span>
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               </InfoWindow>
             )}
           </GoogleMap>
+
+          {/* Pinning Location Helper Banner */}
+          {isPinningLocation && (
+            <div className="absolute top-4 left-1/2 -translate-x-1/2 z-30 bg-sky-500 text-slate-950 px-4 py-2 rounded-xl shadow-2xl font-bold text-xs flex items-center gap-2 border border-white/50">
+              <MapPin className="w-4 h-4 shrink-0" />
+              <span>Click anywhere on the map to set your current position</span>
+              {onTogglePinLocation && (
+                <button
+                  type="button"
+                  onClick={onTogglePinLocation}
+                  className="ml-2 px-2 py-0.5 rounded bg-slate-950 text-white text-[10px] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Floating Live GPS & Camera Controls */}
+          <div className="absolute bottom-6 left-4 right-16 z-20 flex flex-col items-start gap-2 pointer-events-none">
+            {gpsError && (
+              <div className="pointer-events-auto max-w-lg px-3 py-2.5 rounded-xl bg-rose-950/95 border border-rose-500/50 text-rose-100 text-[11px] font-medium shadow-xl backdrop-blur-md space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0 mt-0.5" />
+                  <span>{gpsError}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {onRetryGps && (
+                    <button
+                      type="button"
+                      onClick={onRetryGps}
+                      className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[10px] cursor-pointer"
+                    >
+                      Retry GPS
+                    </button>
+                  )}
+                  {onUseNetworkApproxLocation && (
+                    <button
+                      type="button"
+                      onClick={onUseNetworkApproxLocation}
+                      className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-600 font-semibold text-[10px] cursor-pointer"
+                    >
+                      Use Network Approx. City
+                    </button>
+                  )}
+                  {onTogglePinLocation && (
+                    <button
+                      type="button"
+                      onClick={onTogglePinLocation}
+                      className="px-2.5 py-1 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-[10px] cursor-pointer"
+                    >
+                      Pin Location on Map
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Active Route Traffic Color Legend */}
+            {selectedRoute && (
+              <div className="pointer-events-auto inline-flex flex-wrap items-center gap-3 px-3 py-1.5 rounded-xl bg-slate-900/95 border border-slate-700/80 text-[11px] font-semibold text-slate-200 shadow-xl backdrop-blur-md">
+                <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold flex items-center gap-1.5">
+                  <span
+                    className={`w-2 h-2 rounded-full ${
+                      selectedRoute.trafficDataSource === 'estimated'
+                        ? 'bg-amber-400'
+                        : 'bg-emerald-400 animate-pulse'
+                    }`}
+                  />
+                  {selectedRoute.trafficDataSource === 'estimated'
+                    ? 'Route Flow (Estimated):'
+                    : 'Your Route Live Traffic:'}
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-green-500 shadow-sm shadow-green-500/50" />
+                  <span>No Traffic</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 shadow-sm shadow-yellow-400/50" />
+                  <span>Lesser Traffic</span>
+                </span>
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm shadow-red-500/50" />
+                  <span>Heavy Traffic</span>
+                </span>
+                {selectedRoute.trafficUpdatedAt && (
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {selectedRoute.trafficUpdatedAt}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <div className="pointer-events-auto flex flex-wrap items-center gap-2">
+              {selectedRoute && !isNavigating && onStartNavigation && (
+                <button
+                  type="button"
+                  onClick={onStartNavigation}
+                  className="px-3.5 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 border border-emerald-300 text-slate-950 text-xs font-extrabold shadow-xl flex items-center gap-1.5 transition-all cursor-pointer"
+                  title="Start real-time turn-by-turn GPS navigation"
+                >
+                  <Navigation className="w-3.5 h-3.5 fill-current" />
+                  <span>Start Live Nav</span>
+                </button>
+              )}
+
+              {onToggleGpsTracking && (
+                <button
+                  type="button"
+                  onClick={onToggleGpsTracking}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold shadow-xl backdrop-blur-md flex items-center gap-2 transition-all cursor-pointer ${
+                    isGpsTracking
+                      ? gpsPosition
+                        ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-300 hover:bg-emerald-900/90'
+                        : 'bg-amber-950/90 border-amber-500/60 text-amber-200 hover:bg-amber-900/90'
+                      : 'bg-slate-900/95 border-slate-700 text-slate-200 hover:bg-slate-800 hover:text-white'
+                  }`}
+                  title={isGpsTracking ? 'Disconnect live GPS tracking' : 'Connect real-time device GPS to the map'}
+                >
+                  {isGpsTracking ? (
+                    <>
+                      <span
+                        className={`w-2 h-2 rounded-full animate-pulse ${
+                          gpsPosition ? 'bg-emerald-400' : 'bg-amber-400'
+                        }`}
+                      />
+                      <LocateFixed
+                        className={`w-4 h-4 ${gpsPosition ? 'text-emerald-400' : 'text-amber-400'}`}
+                      />
+                      <span>
+                        {gpsPosition
+                          ? `Live GPS${
+                              gpsModeLabel ? ` (${gpsModeLabel})` : ' ON'
+                            }${typeof gpsAccuracyMeters === 'number' ? ` • ±${Math.round(gpsAccuracyMeters)}m` : ''}`
+                          : gpsModeLabel || 'GPS Acquiring...'}
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      <LocateOff className="w-4 h-4 text-sky-400" />
+                      <span>Connect Live GPS</span>
+                    </>
+                  )}
+                </button>
+              )}
+
+              {onTogglePinLocation && (
+                <button
+                  type="button"
+                  onClick={onTogglePinLocation}
+                  className={`px-3 py-2 rounded-xl border text-xs font-semibold shadow-xl backdrop-blur-md flex items-center gap-1.5 transition-all cursor-pointer ${
+                    isPinningLocation
+                      ? 'bg-sky-500 border-white text-slate-950 font-bold'
+                      : 'bg-slate-900/95 border-slate-700 text-slate-200 hover:bg-slate-800'
+                  }`}
+                  title="Click on the map to manually set your location"
+                >
+                  <MapPin className="w-3.5 h-3.5 text-sky-400" />
+                  <span>{isPinningLocation ? 'Click Map...' : 'Pin My Spot'}</span>
+                </button>
+              )}
+
+              {activeTrackerPos && onToggleFollowGps && (
+                <button
+                  type="button"
+                  onClick={onToggleFollowGps}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold shadow-xl backdrop-blur-md flex items-center gap-1.5 transition-all cursor-pointer ${
+                    followGps
+                      ? 'bg-sky-500 border-sky-300 text-slate-950'
+                      : 'bg-slate-900/95 border-slate-700 text-sky-300 hover:bg-slate-800'
+                  }`}
+                  title={followGps ? 'Camera following your live position' : 'Re-center camera on your position'}
+                >
+                  <Navigation className={`w-3.5 h-3.5 ${followGps ? 'fill-current' : ''}`} />
+                  <span>{followGps ? 'Following Me' : 'Re-center GPS'}</span>
+                </button>
+              )}
+
+              {isNavigating && followGps && (
+                <button
+                  type="button"
+                  onClick={() => setHeadingUp((h) => !h)}
+                  className={`px-3 py-2 rounded-xl border text-xs font-bold shadow-xl backdrop-blur-md flex items-center gap-1.5 transition-all cursor-pointer ${
+                    headingUp
+                      ? 'bg-indigo-500 border-indigo-300 text-white'
+                      : 'bg-slate-900/95 border-slate-700 text-slate-200 hover:bg-slate-800'
+                  }`}
+                  title="Toggle 3D Heading-Up driver camera vs North-Up 2D map"
+                >
+                  <Compass className="w-3.5 h-3.5" />
+                  <span>{headingUp ? '3D Heading' : 'North Up'}</span>
+                </button>
+              )}
+
+              {selectedRoute && followGps && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onDisableFollowGps?.();
+                    setHeadingUp(false);
+                    setFitOverviewTrigger((n) => n + 1);
+                  }}
+                  className="px-3 py-2 rounded-xl border border-slate-700 bg-slate-900/95 hover:bg-slate-800 text-slate-200 text-xs font-semibold shadow-xl backdrop-blur-md flex items-center gap-1.5 cursor-pointer"
+                  title="Zoom out to inspect the full route corridor"
+                >
+                  <Compass className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Full Route</span>
+                </button>
+              )}
+
+            </div>
+          </div>
       </div>
     );
   }

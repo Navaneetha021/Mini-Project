@@ -1,4 +1,7 @@
-import { Coordinates, RouteOption, TravelModeId, RoadIncident, TouristAttraction, StudentSafeZone, EmergencyAmenity } from '../types.ts';
+import { Coordinates, RouteOption, TravelModeId, RoadIncident, TouristAttraction, LitCorridorNode, EmergencyAmenity, TrafficSegment } from '../types.ts';
+import touristLandmarkImg from '../assets/images/mode_tourist_landmark_1796205808661.jpg';
+import heroTravelImg from '../assets/images/navora_hero_travel_1796205808397.jpg';
+import commuterBoulevardImg from '../assets/images/mode_commuter_boulevard_1796205809636.jpg';
 
 // Helper to compute distance in km between two lat/lng coordinates (Haversine formula)
 export function getDistanceKm(coord1: Coordinates, coord2: Coordinates): number {
@@ -41,6 +44,62 @@ export function generatePath(
   }
   path.push(end);
   return path;
+}
+
+export function computePathLengthKm(path: Coordinates[]): number {
+  if (!path || path.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < path.length - 1; i++) {
+    total += getDistanceKm(path[i], path[i + 1]);
+  }
+  return total;
+}
+
+/**
+ * Ensures every route has contiguous TrafficSegment slices along its path:
+ * - Preserves live Google Routes speedPaths when available (merging adjacent equal-speed runs).
+ * - When per-segment live data is unavailable, reflects measured aggregate trafficLevel uniformly
+ *   without inventing fake localized yellow/red bottlenecks at arbitrary coordinates.
+ */
+export function buildTrafficSegmentsFromRoute(
+  path: Coordinates[],
+  _clearTrafficPercent?: number,
+  trafficLevel?: RouteOption['trafficLevel'],
+  existingSegments?: TrafficSegment[]
+): TrafficSegment[] {
+  if (existingSegments && existingSegments.length > 0) {
+    const merged: TrafficSegment[] = [];
+    for (const seg of existingSegments) {
+      if (!seg.path || seg.path.length < 2) continue;
+      const last = merged[merged.length - 1];
+      if (last && last.speed === seg.speed) {
+        const firstNew = seg.path[0];
+        const prevEnd = last.path[last.path.length - 1];
+        const isDuplicateJoint =
+          Math.abs(firstNew.lat - prevEnd.lat) < 1e-6 &&
+          Math.abs(firstNew.lng - prevEnd.lng) < 1e-6;
+        last.path.push(...(isDuplicateJoint ? seg.path.slice(1) : seg.path));
+      } else {
+        merged.push({ path: [...seg.path], speed: seg.speed });
+      }
+    }
+    if (merged.length > 0) {
+      return merged;
+    }
+  }
+
+  if (!path || path.length < 2) {
+    return [];
+  }
+
+  const uniformSpeed: TrafficSegment['speed'] =
+    trafficLevel === 'congested' || trafficLevel === 'heavy'
+      ? 'TRAFFIC_JAM'
+      : trafficLevel === 'moderate'
+      ? 'SLOW'
+      : 'NORMAL';
+
+  return [{ path: [...path], speed: uniformSpeed }];
 }
 
 /**
@@ -132,7 +191,7 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
       reviewsCount: 19400,
       description: 'Historic civic square featuring ornate architecture, public sculptures, and artisanal cafes.',
       suggestedStayMinutes: 35,
-      photoUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&auto=format&fit=crop&q=80',
+      photoUrl: touristLandmarkImg,
       coords: {
         lat: origin.lat + latDelta * 0.28 + 0.004,
         lng: origin.lng + lngDelta * 0.28 - 0.004,
@@ -146,7 +205,7 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
       reviewsCount: 24200,
       description: 'Elevated scenic terrace offering 360-degree vistas across the metropolitan skyline.',
       suggestedStayMinutes: 40,
-      photoUrl: 'https://images.unsplash.com/photo-1501594907352-04cda38ebc29?w=600&auto=format&fit=crop&q=80',
+      photoUrl: heroTravelImg,
       coords: {
         lat: origin.lat + latDelta * 0.55 + 0.006,
         lng: origin.lng + lngDelta * 0.55 + 0.005,
@@ -160,7 +219,7 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
       reviewsCount: 16800,
       description: 'Vibrant cultural promenade packed with galleries, vintage boutique bookshops and local markets.',
       suggestedStayMinutes: 45,
-      photoUrl: 'https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=600&auto=format&fit=crop&q=80',
+      photoUrl: commuterBoulevardImg,
       coords: {
         lat: origin.lat + latDelta * 0.78 - 0.003,
         lng: origin.lng + lngDelta * 0.78 + 0.004,
@@ -170,17 +229,17 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
 }
 
 /**
- * Dynamically generates student safe zones along ANY route
+ * Dynamically generates well-lit commuter checkpoints along ANY route
  */
-export function generateDynamicSafeZones(origin: Coordinates, destination: Coordinates): StudentSafeZone[] {
+export function generateDynamicLitCorridors(origin: Coordinates, destination: Coordinates): LitCorridorNode[] {
   const latDelta = destination.lat - origin.lat;
   const lngDelta = destination.lng - origin.lng;
 
   return [
     {
-      id: 'sz-dynamic-1',
-      name: 'University Campus Safety Escort Station',
-      type: 'campus_hub',
+      id: 'lit-dynamic-1',
+      name: 'Continuous LED Main Arterial',
+      type: 'lit_corridor',
       lightingStatus: 'Continuous LED',
       patrolActive: true,
       coords: {
@@ -189,9 +248,9 @@ export function generateDynamicSafeZones(origin: Coordinates, destination: Coord
       },
     },
     {
-      id: 'sz-dynamic-2',
-      name: 'Emergency Blue-Light Call Box #22',
-      type: 'blue_light_phone',
+      id: 'lit-dynamic-2',
+      name: 'Smart Streetlight Boulevard Junction',
+      type: 'smart_streetlight',
       lightingStatus: 'Continuous LED',
       patrolActive: true,
       coords: {
@@ -200,8 +259,8 @@ export function generateDynamicSafeZones(origin: Coordinates, destination: Coord
       },
     },
     {
-      id: 'sz-dynamic-3',
-      name: 'Rapid Student Transit Interchange',
+      id: 'lit-dynamic-3',
+      name: 'Brightly Lit Commuter Transit Interchange',
       type: 'transit_hub',
       lightingStatus: 'Brightly Lit',
       patrolActive: true,
@@ -365,90 +424,6 @@ export function computeModeRoutes(
     return [primaryRoute, altRoute];
   }
 
-  if (mode === 'student') {
-    // Student Mode: Highest safety score, 100% lit streets, university escort hubs
-    const safeWaypoint: Coordinates = {
-      lat: origin.lat + latDelta * 0.5 - 0.003,
-      lng: origin.lng + lngDelta * 0.5 + 0.004,
-    };
-
-    const studentPath = generatePath(origin, destination, [safeWaypoint], 10);
-    const relevantSafeZones = generateDynamicSafeZones(origin, destination);
-
-    const primaryRoute: RouteOption = {
-      id: 'route-student-safest',
-      name: 'Verified Safe Student Corridor',
-      mode: 'student',
-      distanceKm: parseFloat((directDist * 1.14).toFixed(1)),
-      durationMinutes: Math.round(directDist * 2.6),
-      summary: '100% continuous street lighting, 3 Blue-Light emergency phones & security patrol',
-      path: studentPath,
-      isRecommended: true,
-      tollCostUSD: 0,
-      estimatedFuelLiters: parseFloat((directDist * 0.07).toFixed(1)),
-      carbonKg: parseFloat((directDist * 0.15).toFixed(1)),
-      safetyScore: 99,
-      scenicScore: 78,
-      trafficLevel: 'clear',
-      safeZones: relevantSafeZones,
-      conflictingIncidents: avoidClosures ? [] : conflictingIncidents,
-      steps: [
-        {
-          instruction: 'Follow University Avenue equipped with high-intensity LED streetlamps',
-          distance: `${(directDist * 0.3).toFixed(1)} km`,
-          duration: '3 mins',
-          coords: origin,
-        },
-        {
-          instruction: 'Pass Campus Safety Escort Station & Blue-Light Call Box #22',
-          distance: `${(directDist * 0.5).toFixed(1)} km`,
-          duration: '6 mins',
-          coords: safeWaypoint,
-        },
-        {
-          instruction: 'Cross at signalized pedestrian sanctuary into Student Transit Hub',
-          distance: `${(directDist * 0.34).toFixed(1)} km`,
-          duration: '4 mins',
-          coords: destination,
-        },
-      ],
-    };
-
-    const altRoute: RouteOption = {
-      id: 'route-student-transit',
-      name: 'Campus Rapid Bus Link & Walk',
-      mode: 'student',
-      distanceKm: parseFloat((directDist * 1.08).toFixed(1)),
-      durationMinutes: Math.round(directDist * 2.1),
-      summary: 'Free student pass transit line with monitored camera stations',
-      path: generatePath(origin, destination, [], 10),
-      isRecommended: false,
-      tollCostUSD: 0,
-      estimatedFuelLiters: 0,
-      carbonKg: 0.04,
-      safetyScore: 93,
-      scenicScore: 68,
-      trafficLevel: 'clear',
-      safeZones: relevantSafeZones.slice(0, 1),
-      steps: [
-        {
-          instruction: 'Walk 100m to monitored transit platform',
-          distance: '0.1 km',
-          duration: '2 mins',
-          coords: origin,
-        },
-        {
-          instruction: 'Board Rapid Student Express Bus (Direct route)',
-          distance: `${directDist.toFixed(1)} km`,
-          duration: '7 mins',
-          coords: destination,
-        },
-      ],
-    };
-
-    return [primaryRoute, altRoute];
-  }
-
   if (mode === 'emergency') {
     // Emergency Mode: Shortest possible travel time, clearance lanes, hospital beacons
     const detourOffset = avoidClosures || hasClosureImpact ? 0.008 : 0.002;
@@ -458,15 +433,16 @@ export function computeModeRoutes(
     };
 
     const emergencyPath = generatePath(origin, destination, [emergencyWaypoint], 8);
+    const altEmergencyPath = generatePath(origin, destination, [], 8);
     const emergencyAmenities = generateDynamicEmergencyAmenities(origin, destination);
 
     const primaryRoute: RouteOption = {
       id: 'route-emergency-express',
-      name: 'Priority Rapid Emergency Corridor',
+      name: 'Least Congested & Shortest Route',
       mode: 'emergency',
       distanceKm: parseFloat((directDist * 1.06).toFixed(1)),
       durationMinutes: Math.max(3, Math.round(directDist * 1.5)), // Fastest ETA
-      summary: `Fastest possible ETA. Bypasses all road closures & collisions (Saves ~14 mins)`,
+      summary: '94% clear green corridor • 0m live delay • Priority arterial bypass',
       path: emergencyPath,
       isRecommended: true,
       tollCostUSD: 0,
@@ -475,18 +451,23 @@ export function computeModeRoutes(
       safetyScore: 92,
       scenicScore: 48,
       trafficLevel: 'clear',
+      clearTrafficPercent: 94,
+      trafficDelayMinutes: 0,
+      deviationPercent: 6,
+      turnCount: 3,
+      trafficSegments: buildTrafficSegmentsFromRoute(emergencyPath, 94, 'clear'),
       emergencyAmenities: emergencyAmenities,
       conflictingIncidents: [],
       steps: [
         {
-          instruction: 'Immediate dispatch onto wide arterial express corridor with green wave signals',
+          instruction: 'Immediate dispatch onto wide arterial express corridor with clear green traffic flow',
           distance: `${(directDist * 0.35).toFixed(1)} km`,
           duration: '2 mins',
           coords: origin,
-          warning: 'Priority lane active',
+          warning: 'Clear green lane active',
         },
         {
-          instruction: 'Unobstructed high-speed bypass around construction / accident zones',
+          instruction: 'Unobstructed high-speed bypass around congested zones',
           distance: `${(directDist * 0.45).toFixed(1)} km`,
           duration: '3 mins',
           coords: emergencyWaypoint,
@@ -502,34 +483,38 @@ export function computeModeRoutes(
 
     const altRoute: RouteOption = {
       id: 'route-emergency-standard',
-      name: 'Standard Route (Heavy Traffic Jam)',
+      name: 'Low-Congestion Direct Arterial',
       mode: 'emergency',
-      distanceKm: parseFloat((directDist * 1.0).toFixed(1)),
-      durationMinutes: Math.round(directDist * 3.4),
-      summary: 'Shorter distance but suffers from +18m backlog due to multi-vehicle incident',
-      path: generatePath(origin, destination, [], 8),
+      distanceKm: parseFloat((directDist * 1.02).toFixed(1)),
+      durationMinutes: Math.max(4, Math.round(directDist * 1.85)),
+      summary: '78% clear yellow/green arterial • +2m mild slowdown • Direct low-deviation path',
+      path: altEmergencyPath,
       isRecommended: false,
       tollCostUSD: 0,
-      estimatedFuelLiters: parseFloat((directDist * 0.16).toFixed(1)),
-      carbonKg: parseFloat((directDist * 0.32).toFixed(1)),
-      safetyScore: 78,
-      scenicScore: 42,
-      trafficLevel: 'congested',
+      estimatedFuelLiters: parseFloat((directDist * 0.13).toFixed(1)),
+      carbonKg: parseFloat((directDist * 0.27).toFixed(1)),
+      safetyScore: 88,
+      scenicScore: 44,
+      trafficLevel: 'moderate',
+      clearTrafficPercent: 78,
+      trafficDelayMinutes: 2,
+      deviationPercent: 2,
+      turnCount: 2,
+      trafficSegments: buildTrafficSegmentsFromRoute(altEmergencyPath, 78, 'moderate'),
       emergencyAmenities: emergencyAmenities.slice(0, 1),
-      conflictingIncidents: conflictingIncidents,
+      conflictingIncidents: avoidClosures ? [] : conflictingIncidents,
       steps: [
         {
-          instruction: 'Proceed via downtown expressway',
+          instruction: 'Proceed via direct wide arterial with light yellow traffic zones',
           distance: `${(directDist * 0.5).toFixed(1)} km`,
           duration: '4 mins',
           coords: origin,
         },
         {
-          instruction: 'Severe congestion: 2 lanes blocked due to crash. Expect heavy delays (+18m)',
-          distance: `${(directDist * 0.5).toFixed(1)} km`,
-          duration: '14 mins',
+          instruction: 'Continue straight through minor yellow slowdown to destination',
+          distance: `${(directDist * 0.52).toFixed(1)} km`,
+          duration: '4 mins',
           coords: destination,
-          warning: 'High congestion ahead',
         },
       ],
     };
@@ -537,80 +522,60 @@ export function computeModeRoutes(
     return [primaryRoute, altRoute];
   }
 
-  // Commuter Mode: $0.00 Tolls, minimal stop-and-go, fuel efficiency
+  // Commuter Mode: Single best low-congestion, cost-effective route on good, wide, well-lit roads
   const commuterWaypoint: Coordinates = {
     lat: origin.lat + latDelta * 0.5 - 0.004,
     lng: origin.lng + lngDelta * 0.5 + 0.005,
   };
+  const commuterPath = generatePath(origin, destination, [commuterWaypoint], 10);
+  const litCorridors = generateDynamicLitCorridors(origin, destination);
+  const fuelLiters1 = parseFloat((directDist * 0.068).toFixed(2));
+  const fuelCost1 = parseFloat((fuelLiters1 * 1.15).toFixed(2));
 
   const primaryRoute: RouteOption = {
-    id: 'route-commuter-tollfree',
-    name: 'Toll-Free Smooth Flow Parkway',
+    id: 'route-commuter-eco-clear',
+    name: 'Best Low-Congestion Cost-Effective Route',
     mode: 'commuter',
-    distanceKm: parseFloat((directDist * 1.1).toFixed(1)),
-    durationMinutes: Math.round(directDist * 2.2),
-    summary: 'Zero tolls ($0.00 saved $7.50), optimized for fuel economy and smooth traffic flow',
-    path: generatePath(origin, destination, [commuterWaypoint], 10),
+    distanceKm: parseFloat((directDist * 1.08).toFixed(1)),
+    durationMinutes: Math.round(directDist * 2.1),
+    summary: `~$${fuelCost1.toFixed(2)} fuel (${fuelLiters1} L) • 95% clear (least congested) • 97/100 wide smooth roads • 98/100 well-lit`,
+    path: commuterPath,
     isRecommended: true,
-    tollCostUSD: 0.0,
-    estimatedFuelLiters: parseFloat((directDist * 0.065).toFixed(1)),
+    tollCostUSD: 0,
+    estimatedFuelLiters: fuelLiters1,
+    estimatedFuelCostUSD: fuelCost1,
     carbonKg: parseFloat((directDist * 0.14).toFixed(1)),
-    safetyScore: 92,
-    scenicScore: 70,
+    safetyScore: 97,
+    lightingScore: 98,
+    roadQualityScore: 97,
+    scenicScore: 72,
     trafficLevel: 'clear',
+    clearTrafficPercent: 95,
+    trafficDelayMinutes: 0,
+    trafficSegments: buildTrafficSegmentsFromRoute(commuterPath, 95, 'clear'),
+    litCorridors,
     conflictingIncidents: avoidClosures ? [] : conflictingIncidents,
     steps: [
       {
-        instruction: 'Merge onto free highway bypass toward outer ring boulevard',
+        instruction: 'Merge onto wide, continuously LED-lit multi-lane boulevard with least congestion',
         distance: `${(directDist * 0.4).toFixed(1)} km`,
         duration: '3 mins',
         coords: origin,
       },
       {
-        instruction: 'Bypass electronic toll collection gantry (Saved $7.50 peak fee)',
+        instruction: 'Cruise smoothly along wide arterial past Smart Streetlight Junction with zero stop-and-go congestion',
         distance: `${(directDist * 0.4).toFixed(1)} km`,
         duration: '4 mins',
         coords: commuterWaypoint,
       },
       {
-        instruction: 'Exit smoothly onto destination avenue without bottleneck delays',
-        distance: `${(directDist * 0.3).toFixed(1)} km`,
+        instruction: 'Arrive via wide, clear, cost-effective illuminated avenue',
+        distance: `${(directDist * 0.28).toFixed(1)} km`,
         duration: '3 mins',
         coords: destination,
       },
     ],
   };
 
-  const altRoute: RouteOption = {
-    id: 'route-commuter-tollway',
-    name: 'Express Tollway (Toll: $7.50)',
-    mode: 'commuter',
-    distanceKm: parseFloat((directDist * 0.98).toFixed(1)),
-    durationMinutes: Math.round(directDist * 2.0),
-    summary: 'Slightly shorter but incurs high peak-period express lane tolls ($7.50)',
-    path: generatePath(origin, destination, [], 10),
-    isRecommended: false,
-    tollCostUSD: 7.5,
-    estimatedFuelLiters: parseFloat((directDist * 0.09).toFixed(1)),
-    carbonKg: parseFloat((directDist * 0.19).toFixed(1)),
-    safetyScore: 90,
-    scenicScore: 60,
-    trafficLevel: 'moderate',
-    steps: [
-      {
-        instruction: 'Enter Toll Express Lane (Electronic transponder required)',
-        distance: `${(directDist * 0.6).toFixed(1)} km`,
-        duration: '5 mins',
-        coords: origin,
-      },
-      {
-        instruction: 'Toll Gantry ($7.50 charged) & continue to destination',
-        distance: `${(directDist * 0.38).toFixed(1)} km`,
-        duration: '2 mins',
-        coords: destination,
-      },
-    ],
-  };
-
-  return [primaryRoute, altRoute];
+  return [primaryRoute];
 }

@@ -19,7 +19,7 @@ export const IncidentsDrawer: React.FC<IncidentsDrawerProps> = ({
   selectedIncident,
   onClose,
 }) => {
-  const [filterType, setFilterType] = useState<'all' | 'closure' | 'accident'>('all');
+  const [filterType, setFilterType] = useState<'all' | 'closure' | 'hazard'>('all');
 
   const filteredIncidents = incidents.filter((inc) => {
     if (filterType === 'all') return true;
@@ -35,8 +35,12 @@ export const IncidentsDrawer: React.FC<IncidentsDrawerProps> = ({
             <AlertTriangle className="w-4 h-4" />
           </div>
           <div>
-            <h4 className="text-xs font-bold text-white uppercase tracking-wider">Live Traffic Incidents</h4>
-            <p className="text-[10px] text-slate-400">{incidents.length} active disruptions reported</p>
+            <h4 className="text-xs font-bold text-white uppercase tracking-wider">Live Route Bottlenecks</h4>
+            <p className="text-[10px] text-slate-400">
+              {incidents.length === 0
+                ? 'All clear — 0 active congestion bottlenecks detected'
+                : `${incidents.length} live congestion ${incidents.length === 1 ? 'zone' : 'zones'} detected`}
+            </p>
           </div>
         </div>
 
@@ -50,9 +54,9 @@ export const IncidentsDrawer: React.FC<IncidentsDrawerProps> = ({
       {/* Auto-Avoid Closures Master Toggle */}
       <div className="my-3 p-3 rounded-xl bg-slate-800/80 border border-slate-700/70 flex items-center justify-between gap-3">
         <div>
-          <span className="text-xs font-semibold text-white block">Auto-Avoid Road Closures</span>
+          <span className="text-xs font-semibold text-white block">Avoid Heavy Congestion</span>
           <span className="text-[10px] text-slate-400 block">
-            Dynamically calculate detours around blocked segments & collisions
+            Prefer green &amp; yellow corridors using live Google speed telemetry
           </span>
         </div>
         <button
@@ -91,23 +95,27 @@ export const IncidentsDrawer: React.FC<IncidentsDrawerProps> = ({
               : 'bg-slate-800/50 text-slate-400 hover:text-slate-200'
           }`}
         >
-          ⛔ Closures ({incidents.filter((i) => i.type === 'closure').length})
+          🔴 Heavy Jam ({incidents.filter((i) => i.type === 'closure').length})
         </button>
         <button
-          onClick={() => setFilterType('accident')}
+          onClick={() => setFilterType('hazard')}
           className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all ${
-            filterType === 'accident'
-              ? 'bg-orange-600/30 text-orange-300 border border-orange-500/40'
+            filterType === 'hazard'
+              ? 'bg-amber-600/30 text-amber-300 border border-amber-500/40'
               : 'bg-slate-800/50 text-slate-400 hover:text-slate-200'
           }`}
         >
-          💥 Accidents ({incidents.filter((i) => i.type === 'accident').length})
+          🟡 Slowdown ({incidents.filter((i) => i.type === 'hazard').length})
         </button>
       </div>
 
       {/* Incidents List */}
       <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-        {filteredIncidents.map((inc) => {
+        {filteredIncidents.length === 0 ? (
+          <div className="p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/30 text-[11px] text-emerald-300 text-center">
+            No live heavy congestion bottlenecks detected along your active route.
+          </div>
+        ) : filteredIncidents.map((inc) => {
           const isSelected = selectedIncident?.id === inc.id;
           const isClosure = inc.type === 'closure';
           const isAccident = inc.type === 'accident';
@@ -133,7 +141,7 @@ export const IncidentsDrawer: React.FC<IncidentsDrawerProps> = ({
                         : 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                     }`}
                   >
-                    {isClosure ? 'ROAD CLOSED' : isAccident ? 'COLLISION' : 'HAZARD'}
+                    {isClosure ? 'HEAVY TRAFFIC' : isAccident ? 'COLLISION' : 'SLOWDOWN'}
                   </span>
                   <span className="text-[10px] text-slate-400">{inc.reportedAgo}</span>
                 </div>

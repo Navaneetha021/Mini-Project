@@ -1,13 +1,16 @@
-import { TravelModeConfig, LocationItem, TouristAttraction, StudentSafeZone, EmergencyAmenity, RoadIncident } from '../types.ts';
+import { TravelModeConfig, LocationItem, TouristAttraction, EmergencyAmenity, RoadIncident } from '../types.ts';
+import touristLandmarkImg from '../assets/images/mode_tourist_landmark_1796205808661.jpg';
+import heroTravelImg from '../assets/images/navora_hero_travel_1796205808397.jpg';
+import commuterBoulevardImg from '../assets/images/mode_commuter_boulevard_1796205809636.jpg';
 
 export const TRAVEL_MODES: Record<string, TravelModeConfig> = {
   tourist: {
     id: 'tourist',
     title: 'Tourist Mode',
-    subtitle: 'Planetariums, museums, temples, parks & landmarks',
-    tagline: 'Discover world-class planetariums, museums, sacred temples & botanical parks',
+    subtitle: 'Most efficient route to cover the chosen tourist attractions',
+    tagline: 'Personalised routes based on your travel itinerary',
     iconName: 'Compass',
-    badge: 'Famous Sights & Culture',
+    badge: 'Personalised Itinerary',
     theme: {
       primary: '#d97706', // amber-600
       primaryBg: 'bg-amber-500/10 dark:bg-amber-500/20',
@@ -17,43 +20,17 @@ export const TRAVEL_MODES: Record<string, TravelModeConfig> = {
       gradient: 'from-amber-500 to-orange-600',
       accentColor: '#f59e0b',
     },
-    corePriority: 'Renowned planetariums, science centers, museums, heritage temples, botanical parks & monuments',
+    corePriority: 'Most efficient route to cover the chosen tourist attractions and give personalised routes based on your travel itinerary',
     keyFeatures: [
-      'Planetariums, full-dome space shows & observatories',
-      'Art, antiquities, history & science museums',
-      'Sacred heritage temples, shrines & architecture',
-      'Botanical parks, gardens, rowboat lakes & promenades',
-    ],
-  },
-  student: {
-    id: 'student',
-    title: 'Student Mode',
-    subtitle: 'Safest routes, well-lit corridors & transit',
-    tagline: 'Prioritize verified campus safety & well-lit pedestrian corridors',
-    iconName: 'GraduationCap',
-    badge: 'Safest & Well-Lit',
-    theme: {
-      primary: '#4f46e5', // indigo-600
-      primaryBg: 'bg-indigo-500/10 dark:bg-indigo-500/20',
-      borderColor: 'border-indigo-500',
-      badgeBg: 'bg-indigo-100 text-indigo-900 border-indigo-300',
-      badgeText: 'text-indigo-800',
-      gradient: 'from-indigo-600 to-blue-600',
-      accentColor: '#6366f1',
-    },
-    corePriority: 'Highest safety index, 100% lit streets, university patrol zones & direct campus transit',
-    keyFeatures: [
-      'Continuous LED lighting & safe corridors',
-      'Emergency Blue-Light phone kiosk markers',
-      'Campus security patrol coverage',
-      'Discounted student transit linkages',
+      'Personalised itinerary route for your chosen spots',
+      'Only selected attractions marked on map',
     ],
   },
   emergency: {
     id: 'emergency',
     title: 'Emergency Mode',
-    subtitle: 'Shortest travel time & rapid clearance',
-    tagline: 'Absolute fastest route avoiding all delays and blockages',
+    subtitle: 'Least time-consuming route of all',
+    tagline: 'Absolute fastest ETA using live traffic, with instant detours around crashes or surges',
     iconName: 'Siren',
     badge: 'Fastest Possible ETA',
     theme: {
@@ -65,21 +42,19 @@ export const TRAVEL_MODES: Record<string, TravelModeConfig> = {
       gradient: 'from-red-600 to-rose-700',
       accentColor: '#ef4444',
     },
-    corePriority: 'Minimum travel time, immediate bypass around accidents/closures, emergency hospital beacons',
+    corePriority: 'Fastest possible route using live Google traffic with automatic detours on crashes or traffic surges',
     keyFeatures: [
-      'Shortest travel time algorithm',
-      'Automatic detour away from road blocks & crashes',
-      'Nearby Level-1 Trauma & Emergency centers',
-      'Priority express thoroughfare routing',
+      'Lowest travel-time route across all corridors',
+      'Auto-detours around crashes & traffic surges',
     ],
   },
   commuter: {
     id: 'commuter',
     title: 'Commuter Mode',
-    subtitle: 'Cost-effective, zero tolls & minimal traffic',
-    tagline: 'Save tolls, cut fuel costs & bypass choke points',
+    subtitle: 'Most cost-effective, low-congestion route',
+    tagline: 'Single best fuel-saving route along wide, well-lit roads',
     iconName: 'Briefcase',
-    badge: 'Zero Tolls & Eco-Friendly',
+    badge: 'Cost-Effective • Wide Roads',
     theme: {
       primary: '#059669', // emerald-600
       primaryBg: 'bg-emerald-500/10 dark:bg-emerald-500/20',
@@ -89,12 +64,10 @@ export const TRAVEL_MODES: Record<string, TravelModeConfig> = {
       gradient: 'from-emerald-600 to-teal-700',
       accentColor: '#10b981',
     },
-    corePriority: 'Free highways (zero toll fees), lowest fuel consumption, and smooth-flow traffic corridors',
+    corePriority: 'Single best low-congestion, cost-effective route along good, wide roads and well-lit corridors for easy travel',
     keyFeatures: [
-      'Toll avoidance ($0.00 commute paths)',
-      'Estimated fuel consumption & carbon savings',
-      'Rush hour bottle-neck avoidance',
-      'Predictable daily arrival timing',
+      'One optimal fuel-saving, low-congestion path',
+      'Wide, smooth roads & well-lit corridors',
     ],
   },
 };
@@ -222,7 +195,7 @@ export const TOURIST_ATTRACTIONS: TouristAttraction[] = [
     reviewsCount: 14200,
     description: 'Iconic moving national historic landmark operating vintage manual cable cars since 1873.',
     suggestedStayMinutes: 30,
-    photoUrl: 'https://images.unsplash.com/photo-1506146332389-18140dc7b2fb?w=600&auto=format&fit=crop&q=80',
+    photoUrl: commuterBoulevardImg,
     coords: { lat: 37.7845, lng: -122.4078 },
   },
   {
@@ -233,7 +206,7 @@ export const TOURIST_ATTRACTIONS: TouristAttraction[] = [
     reviewsCount: 22100,
     description: 'Oldest Chinatown in North America, filled with ornate pagodas, herbalists and tea houses.',
     suggestedStayMinutes: 45,
-    photoUrl: 'https://images.unsplash.com/photo-1541872703-74c5e44368f9?w=600&auto=format&fit=crop&q=80',
+    photoUrl: touristLandmarkImg,
     coords: { lat: 37.7907, lng: -122.4057 },
   },
   {
@@ -244,7 +217,7 @@ export const TOURIST_ATTRACTIONS: TouristAttraction[] = [
     reviewsCount: 18900,
     description: '360-degree panoramic vista across the bay, Golden Gate and financial skyline.',
     suggestedStayMinutes: 40,
-    photoUrl: 'https://images.unsplash.com/photo-1501594907352-04cda38ebc29?w=600&auto=format&fit=crop&q=80',
+    photoUrl: heroTravelImg,
     coords: { lat: 37.8024, lng: -122.4058 },
   },
   {
@@ -255,7 +228,7 @@ export const TOURIST_ATTRACTIONS: TouristAttraction[] = [
     reviewsCount: 31000,
     description: 'Grand Greco-Roman colonnade and tranquil swan lagoon from the 1915 Panama-Pacific Expo.',
     suggestedStayMinutes: 45,
-    photoUrl: 'https://images.unsplash.com/photo-1521464302861-ce943917d6c3?w=600&auto=format&fit=crop&q=80',
+    photoUrl: touristLandmarkImg,
     coords: { lat: 37.8029, lng: -122.4484 },
   },
   {
@@ -266,51 +239,8 @@ export const TOURIST_ATTRACTIONS: TouristAttraction[] = [
     reviewsCount: 28000,
     description: 'Historic clock tower food hall championing local sourdough, organic gelatos, and espresso.',
     suggestedStayMinutes: 35,
-    photoUrl: 'https://images.unsplash.com/photo-1518709268805-4e9042af9f23?w=600&auto=format&fit=crop&q=80',
+    photoUrl: heroTravelImg,
     coords: { lat: 37.7955, lng: -122.3937 },
-  },
-];
-
-export const STUDENT_SAFE_ZONES: StudentSafeZone[] = [
-  {
-    id: 'sz-1',
-    name: 'Telegraph South Campus Escort Hub',
-    type: 'campus_hub',
-    coords: { lat: 37.868, lng: -122.259 },
-    lightingStatus: 'Continuous LED',
-    patrolActive: true,
-  },
-  {
-    id: 'sz-2',
-    name: 'Emergency Blue-Light Phone #14',
-    type: 'blue_light_phone',
-    coords: { lat: 37.8715, lng: -122.258 },
-    lightingStatus: 'Continuous LED',
-    patrolActive: true,
-  },
-  {
-    id: 'sz-3',
-    name: 'Downtown University Rapid Transit Hub',
-    type: 'transit_hub',
-    coords: { lat: 37.8701, lng: -122.2682 },
-    lightingStatus: 'Brightly Lit',
-    patrolActive: true,
-  },
-  {
-    id: 'sz-4',
-    name: 'Campus Police Station & 24/7 Safety Escort',
-    type: 'police_kiosk',
-    coords: { lat: 37.8726, lng: -122.2574 },
-    lightingStatus: 'Continuous LED',
-    patrolActive: true,
-  },
-  {
-    id: 'sz-5',
-    name: 'Powell St Safe Transit Concourse',
-    type: 'transit_hub',
-    coords: { lat: 37.7844, lng: -122.408 },
-    lightingStatus: 'Brightly Lit',
-    patrolActive: true,
   },
 ];
 

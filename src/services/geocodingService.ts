@@ -141,36 +141,200 @@ export const GLOBAL_PRESET_LOCATIONS: LocationItem[] = [
 // In-memory cache for fast lookups
 const geocodeCache: Record<string, LocationItem[]> = {};
 
+export interface ResolvedLocation {
+  name: string;
+  address: string;
+  coords: Coordinates;
+}
+
+export interface SearchLocationsOptions {
+  sessionToken?: google.maps.places.AutocompleteSessionToken;
+  biasCenter?: Coordinates;
+}
+
 /**
- * Searches for any location worldwide using live geocoding API with preset fallbacks.
+ * Creates a fresh Google Places AutocompleteSessionToken when Google Places SDK is loaded.
  */
-export async function searchLocationsWorldwide(query: string): Promise<LocationItem[]> {
+export async function createAutocompleteSessionToken(): Promise<google.maps.places.AutocompleteSessionToken | undefined> {
+  try {
+    if (typeof window !== 'undefined' && typeof (window as any).google?.maps?.importLibrary === 'function') {
+      const { AutocompleteSessionToken } = (await (window as any).google.maps.importLibrary('places')) as google.maps.PlacesLibrary;
+      return new AutocompleteSessionToken();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * Resolves a LocationItem (either already carrying coords or a lazy Autocomplete PlacePrediction)
+ * into concrete latitude/longitude coordinates and formatted address.
+ */
+export async function resolveLocationItem(item: LocationItem): Promise<ResolvedLocation | null> {
+  if (item.coords) {
+    return {
+      name: item.name,
+      address: item.address,
+      coords: item.coords,
+    };
+  }
+  if (item.resolvePlace) {
+    try {
+      return await item.resolvePlace();
+    } catch (err) {
+      console.warn('Failed to resolve selected autocomplete place:', err);
+    }
+  }
+  return null;
+}
+
+function formatFullPlaceAddress(name?: string | null, formattedAddress?: string | null): string {
+  const cleanName = (name || '').trim();
+  const cleanAddr = (formattedAddress || '').trim();
+  if (!cleanAddr) return cleanName;
+  if (!cleanName) return cleanAddr;
+  if (cleanAddr.toLowerCase().includes(cleanName.toLowerCase())) {
+    return cleanAddr;
+  }
+  return `${cleanName}, ${cleanAddr}`;
+}
+
+/**
+ * Searches for any location worldwide using Google Places AutocompleteSuggestion (New)
+ * first when loaded, with Place.searchByText and OpenStreetMap Nominatim fallbacks.
+ */
+export async function searchLocationsWorldwide(
+  query: string,
+  options?: SearchLocationsOptions
+): Promise<LocationItem[]> {
   const trimmed = query.trim();
   if (!trimmed || trimmed.length < 2) {
     return GLOBAL_PRESET_LOCATIONS.slice(0, 6);
   }
 
-  const cacheKey = trimmed.toLowerCase();
+  const lowerQuery = trimmed.toLowerCase();
+  const localMatches = GLOBAL_PRESET_LOCATIONS.filter(
+    (loc) =>
+      loc.name.toLowerCase().includes(lowerQuery) ||
+      loc.address.toLowerCase().includes(lowerQuery)
+  );
+
+  // 1. Primary: Google Places API (New) AutocompleteSuggestion — gives exact neighborhood/locality disambiguation
+  try {
+    if (typeof window !== 'undefined' && typeof (window as any).google?.maps?.importLibrary === 'function') {
+      const { AutocompleteSuggestion } = (await (window as any).google.maps.importLibrary('places')) as google.maps.PlacesLibrary;
+      if (AutocompleteSuggestion && typeof AutocompleteSuggestion.fetchAutocompleteSuggestions === 'function') {
+        const req: google.maps.places.AutocompleteRequest = {
+          input: trimmed,
+          internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+        };
+        if (options?.sessionToken) {
+          req.sessionToken = options.sessionToken;
+        }
+        if (options?.biasCenter) {
+          req.locationBias = { center: options.biasCenter, radius: 50000 };
+        }
+
+        const { suggestions } = await AutocompleteSuggestion.fetchAutocompleteSuggestions(req);
+        if (suggestions && suggestions.length > 0) {
+          const mapped: LocationItem[] = suggestions
+            .filter((s) => s.placePrediction)
+            .map((s, idx) => {
+              const pred = s.placePrediction!;
+              const mainText = pred.mainText?.text || pred.text.text;
+              const secondaryText = pred.secondaryText?.text || '';
+              const fullText = pred.text.text || (secondaryText ? `${mainText}, ${secondaryText}` : mainText);
+
+              return {
+                id: `ac-${pred.placeId || idx}`,
+                placeId: pred.placeId,
+                name: mainText,
+                address: secondaryText ? `${mainText}, ${secondaryText}` : fullText,
+                source: 'google' as const,
+                resolvePlace: async () => {
+                  const place = pred.toPlace();
+                  await place.fetchFields({
+                    fields: ['id', 'displayName', 'formattedAddress', 'location'],
+                  });
+                  if (!place.location) return null;
+                  const resolvedName = place.displayName || mainText;
+                  const resolvedAddress = formatFullPlaceAddress(resolvedName, place.formattedAddress || fullText);
+                  return {
+                    name: resolvedName,
+                    address: resolvedAddress,
+                    coords: {
+                      lat: place.location.lat(),
+                      lng: place.location.lng(),
+                    },
+                  };
+                },
+              };
+            });
+
+          if (mapped.length > 0) {
+            return mapped;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Google Places AutocompleteSuggestion skipped, trying Place.searchByText:', err);
+  }
+
+  // 2. Secondary: Google Places API (New) Place.searchByText
+  try {
+    if (typeof window !== 'undefined' && typeof (window as any).google?.maps?.importLibrary === 'function') {
+      const { Place } = (await (window as any).google.maps.importLibrary('places')) as google.maps.PlacesLibrary;
+      const textReq: google.maps.places.SearchByTextRequest = {
+        textQuery: trimmed,
+        fields: ['id', 'displayName', 'formattedAddress', 'location'],
+        maxResultCount: 6,
+        internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+      };
+      if (options?.biasCenter) {
+        textReq.locationBias = { center: options.biasCenter, radius: 50000 };
+      }
+      const { places } = await Place.searchByText(textReq);
+
+      if (places && places.length > 0) {
+        const googleResults: LocationItem[] = places
+          .filter((p) => p.location && p.displayName)
+          .map((p, idx) => ({
+            id: `gplace-${p.id || idx}`,
+            placeId: p.id,
+            name: p.displayName as string,
+            address: formatFullPlaceAddress(p.displayName, p.formattedAddress),
+            source: 'google' as const,
+            coords: {
+              lat: p.location!.lat(),
+              lng: p.location!.lng(),
+            },
+          }));
+
+        if (googleResults.length > 0) {
+          return googleResults;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('Google Places text search skipped, falling back to Nominatim:', err);
+  }
+
+  // 3. Tertiary Fallback: OpenStreetMap Nominatim for worldwide addresses
+  const cacheKey = `${lowerQuery}|${options?.biasCenter ? `${options.biasCenter.lat.toFixed(1)},${options.biasCenter.lng.toFixed(1)}` : 'global'}`;
   if (geocodeCache[cacheKey]) {
     return geocodeCache[cacheKey];
   }
 
-  // 1. First check matching preset items
-  const localMatches = GLOBAL_PRESET_LOCATIONS.filter(
-    (loc) =>
-      loc.name.toLowerCase().includes(cacheKey) ||
-      loc.address.toLowerCase().includes(cacheKey)
-  );
-
   try {
-    // 2. Query OpenStreetMap Nominatim for ANY custom address/city/landmark worldwide
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const timeoutId = setTimeout(() => controller.abort(), 5000);
 
     const response = await fetch(
       `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
         trimmed
-      )}&limit=5&addressdetails=1`,
+      )}&limit=8&addressdetails=1`,
       {
         signal: controller.signal,
         headers: {
@@ -189,16 +353,17 @@ export async function searchLocationsWorldwide(query: string): Promise<LocationI
           const name = item.name || item.display_name.split(',')[0];
           return {
             id: `geo-${item.place_id || idx}`,
-            name: name,
+            name,
             address: item.display_name,
+            source: 'osm' as const,
             coords: { lat, lng },
           };
         });
 
-        // Merge results: prioritize remote exact matches, then local presets
         const combined = [...remoteResults];
         for (const local of localMatches) {
-          if (!combined.some((c) => Math.abs(c.coords.lat - local.coords.lat) < 0.001)) {
+          const localCoords = local.coords;
+          if (localCoords && !combined.some((c) => c.coords && Math.abs(c.coords.lat - localCoords.lat) < 0.001)) {
             combined.push(local);
           }
         }
@@ -211,27 +376,53 @@ export async function searchLocationsWorldwide(query: string): Promise<LocationI
     console.warn('Live geocoding request bypassed or timed out, using fallback:', err);
   }
 
-  // If remote fetch failed or returned nothing, return local matches or generate approximate coordinates
   if (localMatches.length > 0) {
     geocodeCache[cacheKey] = localMatches;
     return localMatches;
   }
 
-  // Generative fallback for arbitrary typed place names
-  return [
-    {
-      id: `custom-${Date.now()}`,
-      name: trimmed,
-      address: `${trimmed} (Custom Location)`,
-      coords: { lat: 37.7749, lng: -122.4194 },
-    },
-  ];
+  return [];
 }
 
 /**
- * Resolves a single text query into exact Coordinates
+ * Resolves a single typed text query into concrete Coordinates.
  */
-export async function geocodeSingleLocation(query: string): Promise<LocationItem | null> {
-  const results = await searchLocationsWorldwide(query);
-  return results.length > 0 ? results[0] : null;
+export async function geocodeSingleLocation(
+  query: string,
+  biasCenter?: Coordinates
+): Promise<ResolvedLocation | null> {
+  const results = await searchLocationsWorldwide(query, { biasCenter });
+  if (results.length === 0) return null;
+  return resolveLocationItem(results[0]);
 }
+
+/**
+ * Reverse-geocodes live GPS coordinates into a readable street/neighborhood address.
+ */
+export async function reverseGeocodeCoords(coords: Coordinates): Promise<string | null> {
+  try {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 3500);
+    const res = await fetch(
+      `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${encodeURIComponent(
+        coords.lat
+      )}&lon=${encodeURIComponent(coords.lng)}&zoom=17&addressdetails=1`,
+      {
+        signal: controller.signal,
+        headers: { 'Accept-Language': 'en' },
+      }
+    );
+    clearTimeout(timeoutId);
+
+    if (res.ok) {
+      const data = await res.json();
+      if (data?.display_name && typeof data.display_name === 'string') {
+        return data.display_name;
+      }
+    }
+  } catch {
+    // Fallback cleanly to null so caller can format coordinate label
+  }
+  return null;
+}
+
