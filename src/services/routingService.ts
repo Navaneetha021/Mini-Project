@@ -18,6 +18,36 @@ export function getDistanceKm(coord1: Coordinates, coord2: Coordinates): number 
   return R * c;
 }
 
+/**
+ * Returns how many kilometres away a tourist attraction is from the starting point.
+ * Prefers exact road/leg distance along the active route when available, falling back
+ * to direct Haversine distance from origin when unselected or off-corridor.
+ */
+export function getAttractionDistanceFromStartKm(
+  poi: TouristAttraction,
+  origin?: Coordinates | null
+): number | null {
+  const directKm = origin ? getDistanceKm(origin, poi.coords) : null;
+  if (typeof poi.distanceFromStartKm === 'number' && Number.isFinite(poi.distanceFromStartKm)) {
+    const km = directKm !== null ? Math.max(poi.distanceFromStartKm, directKm) : poi.distanceFromStartKm;
+    return parseFloat(km.toFixed(1));
+  }
+  if (typeof poi.onRouteKm === 'number' && Number.isFinite(poi.onRouteKm)) {
+    if ((poi.detourMeters ?? 0) <= 300 || poi.stopOrder !== undefined) {
+      const km = directKm !== null ? Math.max(poi.onRouteKm, directKm) : poi.onRouteKm;
+      return parseFloat(km.toFixed(1));
+    }
+    if (directKm !== null) {
+      return parseFloat(directKm.toFixed(1));
+    }
+    return parseFloat(poi.onRouteKm.toFixed(1));
+  }
+  if (directKm !== null) {
+    return parseFloat(directKm.toFixed(1));
+  }
+  return null;
+}
+
 // Generate smooth intermediate polyline coordinates between origin and destination with custom offsets
 export function generatePath(
   start: Coordinates,
@@ -80,7 +110,19 @@ export function buildTrafficSegmentsFromRoute(
           Math.abs(firstNew.lng - prevEnd.lng) < 1e-6;
         last.path.push(...(isDuplicateJoint ? seg.path.slice(1) : seg.path));
       } else {
-        merged.push({ path: [...seg.path], speed: seg.speed });
+        const clonedPath = [...seg.path];
+        if (last) {
+          const prevEnd = last.path[last.path.length - 1];
+          const firstNew = clonedPath[0];
+          const isSamePt =
+            Math.abs(firstNew.lat - prevEnd.lat) < 1e-6 &&
+            Math.abs(firstNew.lng - prevEnd.lng) < 1e-6;
+          // Bridge hairline gaps between adjacent Google speed segments (< 200m)
+          if (!isSamePt && getDistanceKm(prevEnd, firstNew) < 0.2) {
+            clonedPath.unshift(prevEnd);
+          }
+        }
+        merged.push({ path: clonedPath, speed: seg.speed });
       }
     }
     if (merged.length > 0) {
@@ -182,7 +224,7 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
   const latDelta = destination.lat - origin.lat;
   const lngDelta = destination.lng - origin.lng;
 
-  return [
+  const rawSpots: TouristAttraction[] = [
     {
       id: 'tourist-poi-1',
       name: 'Grand City Plaza & Monument',
@@ -226,6 +268,16 @@ export function generateDynamicAttractions(origin: Coordinates, destination: Coo
       },
     },
   ];
+
+  return rawSpots.map((spot, idx) => {
+    const distKm = parseFloat(getDistanceKm(origin, spot.coords).toFixed(1));
+    return {
+      ...spot,
+      onRouteKm: distKm,
+      distanceFromStartKm: distKm,
+      stopOrder: idx + 1,
+    };
+  });
 }
 
 /**

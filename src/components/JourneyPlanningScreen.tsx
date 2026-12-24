@@ -22,7 +22,7 @@ import {
   computeBearingDegrees,
   matchGpsToRoute,
 } from '../services/gpsNavigationService.ts';
-import { getDistanceKm } from '../services/routingService.ts';
+import { getDistanceKm, getAttractionDistanceFromStartKm } from '../services/routingService.ts';
 import { MapComponent } from './MapComponent.tsx';
 import { TurnByTurnNavigator } from './TurnByTurnNavigator.tsx';
 import { IncidentsDrawer } from './IncidentsDrawer.tsx';
@@ -854,43 +854,49 @@ export const JourneyPlanningScreen: React.FC<JourneyPlanningScreenProps> = ({
     }
   };
 
-  // Periodically refresh live Google traffic (every 15s in Emergency crash/surge guard, 60s otherwise)
+  const liveTrafficStateRef = useRef({
+    gpsTelemetry,
+    isResolvingRoute,
+    isRerouting,
+    isNavigating,
+    navSource,
+    activeCustomTouristAttraction,
+  });
+  liveTrafficStateRef.current = {
+    gpsTelemetry,
+    isResolvingRoute,
+    isRerouting,
+    isNavigating,
+    navSource,
+    activeCustomTouristAttraction,
+  };
+
+  // Periodically refresh live Google traffic for ALL modes (every 15s in Emergency, every 30s in Tourist & Commuter)
   useEffect(() => {
     if (!destCoords) return;
 
-    const pollMs = selectedMode === 'emergency' ? 15000 : 60000;
+    const pollMs = selectedMode === 'emergency' ? 15000 : 30000;
     const refreshInterval = setInterval(() => {
-      if (isResolvingRoute || isRerouting) return;
+      const snap = liveTrafficStateRef.current;
+      if (snap.isResolvingRoute || snap.isRerouting) return;
       const liveEvalOrigin =
-        selectedMode === 'emergency' &&
-        isNavigating &&
-        navSource === 'gps' &&
-        gpsTelemetry &&
+        snap.isNavigating &&
+        snap.navSource === 'gps' &&
+        snap.gpsTelemetry &&
         hasJoinedRouteAreaRef.current
-          ? gpsTelemetry.coords
+          ? snap.gpsTelemetry.coords
           : originCoords;
       handleComputeRoutes(
         liveEvalOrigin,
         destCoords,
-        activeCustomTouristAttraction,
+        snap.activeCustomTouristAttraction,
         selectedIdsRef.current,
         true
       );
     }, pollMs);
 
     return () => clearInterval(refreshInterval);
-  }, [
-    destCoords,
-    originCoords,
-    selectedMode,
-    avoidClosures,
-    activeCustomTouristAttraction,
-    isResolvingRoute,
-    isRerouting,
-    isNavigating,
-    navSource,
-    gpsTelemetry,
-  ]);
+  }, [destCoords, originCoords, selectedMode, avoidClosures]);
 
   // Select an autocomplete item for Origin & resolve exact place coordinates
   const handleSelectOriginSuggestion = async (loc: LocationItem) => {
@@ -1993,7 +1999,7 @@ export const JourneyPlanningScreen: React.FC<JourneyPlanningScreenProps> = ({
                   <span className="text-[11px] text-slate-400">
                     {selectedMode === 'emergency'
                       ? 'Auto-scans every 15s for crashes & surges'
-                      : 'Auto-refreshes every 60s'}
+                      : 'Auto-updates live traffic every 30s'}
                   </span>
                 )}
               </div>
@@ -2306,14 +2312,16 @@ export const JourneyPlanningScreen: React.FC<JourneyPlanningScreenProps> = ({
                         const pill = getTouristCategoryPill(poi.category);
                         const isSpotSelected = activeIdSet.has(poi.id);
                         const isRoutedSolo = activeCustomTouristAttraction?.id === poi.id;
-                        const stopNum = selectedMap.get(poi.id)?.stopOrder ?? poi.stopOrder;
+                        const activePoi = selectedMap.get(poi.id) || poi;
+                        const stopNum = activePoi.stopOrder ?? poi.stopOrder;
+                        const distFromStartKm = getAttractionDistanceFromStartKm(activePoi, originCoords);
 
                         return (
                           <div
                             key={poi.id}
                             onClick={() => {
                               if (isSpotSelected) {
-                                setSelectedAttraction(poi);
+                                setSelectedAttraction(activePoi);
                               } else {
                                 handleToggleSelectAttraction(poi);
                               }
@@ -2376,19 +2384,24 @@ export const JourneyPlanningScreen: React.FC<JourneyPlanningScreenProps> = ({
                                   {isSpotSelected && stopNum ? `Stop ${stopNum}: ` : ''}{poi.name}
                                 </h5>
 
-                                <div className="flex flex-wrap items-center gap-1.5 mb-1.5">
+                                <div className="flex flex-wrap items-center gap-1.5 mb-2">
+                                  {distFromStartKm !== null && (
+                                    <span className="text-xs font-extrabold px-2.5 py-0.5 rounded-md bg-sky-500/20 text-sky-200 border border-sky-400/50 shadow-sm">
+                                      📍 {distFromStartKm.toFixed(1)} km from start
+                                    </span>
+                                  )}
                                   {isSpotSelected ? (
-                                    <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
-                                      📍 Marked on Map {poi.onRouteKm !== undefined ? `• ${poi.onRouteKm} km` : ''}
+                                    <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                      ✓ Marked on Map
                                     </span>
                                   ) : (
-                                    <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
+                                    <span className="text-[10px] font-semibold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700">
                                       Not Marked on Map
                                     </span>
                                   )}
-                                  {poi.detourMeters !== undefined && (
-                                    <span className="text-[9px] text-slate-400">
-                                      {poi.detourMeters <= 120 ? 'Right on route' : `+${(poi.detourMeters / 1000).toFixed(1)} km detour`}
+                                  {activePoi.detourMeters !== undefined && (
+                                    <span className="text-[10px] text-slate-400">
+                                      {activePoi.detourMeters <= 120 ? 'Right on route' : `+${(activePoi.detourMeters / 1000).toFixed(1)} km detour`}
                                     </span>
                                   )}
                                 </div>

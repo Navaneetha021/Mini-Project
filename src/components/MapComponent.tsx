@@ -9,8 +9,8 @@ import {
 } from '@vis.gl/react-google-maps';
 import { Coordinates, RouteOption, RoadIncident, TravelModeId, TouristAttraction, LitCorridorNode, EmergencyAmenity, TrafficSegment } from '../types.ts';
 import { matchGpsToRoute } from '../services/gpsNavigationService.ts';
-import { getDistanceKm, buildTrafficSegmentsFromRoute } from '../services/routingService.ts';
-import { AlertTriangle, Camera, Navigation, MapPin, Flame, LocateFixed, LocateOff, Compass, Lightbulb } from 'lucide-react';
+import { getDistanceKm, computePathLengthKm, buildTrafficSegmentsFromRoute, getAttractionDistanceFromStartKm } from '../services/routingService.ts';
+import { AlertTriangle, Camera, Navigation, MapPin, Flame, LocateFixed, LocateOff, Compass, Lightbulb, Layers } from 'lucide-react';
 
 interface MapComponentProps {
   apiKey?: string;
@@ -100,6 +100,62 @@ const GoogleMapPolyline: React.FC<{
       }
     };
   }, [map, path, color, weight, opacity, zIndex, dashed]);
+
+  return null;
+};
+
+// Live Google Maps road-level TrafficLayer (exact red/yellow/green congestion on every road)
+const GoogleMapTrafficLayer: React.FC<{ enabled: boolean }> = ({ enabled }) => {
+  const map = useMap('main-map') || useMap();
+  const layerRef = useRef<google.maps.TrafficLayer | null>(null);
+
+  useEffect(() => {
+    if (!map || !enabled) {
+      if (layerRef.current) {
+        layerRef.current.setMap(null);
+      }
+      return;
+    }
+
+    let cancelled = false;
+
+    const attach = async () => {
+      try {
+        let TrafficLayerCtor = (window as any).google?.maps?.TrafficLayer as
+          | (new () => google.maps.TrafficLayer)
+          | undefined;
+        if (!TrafficLayerCtor && typeof (window as any).google?.maps?.importLibrary === 'function') {
+          const mapsLib = (await (window as any).google.maps.importLibrary('maps')) as google.maps.MapsLibrary;
+          TrafficLayerCtor = mapsLib.TrafficLayer;
+        }
+        if (cancelled || !TrafficLayerCtor) return;
+        if (!layerRef.current) {
+          layerRef.current = new TrafficLayerCtor();
+        }
+        layerRef.current.setMap(map);
+      } catch (err) {
+        console.warn('Unable to attach Google Maps TrafficLayer:', err);
+      }
+    };
+
+    attach();
+
+    return () => {
+      cancelled = true;
+      if (layerRef.current) {
+        layerRef.current.setMap(null);
+      }
+    };
+  }, [map, enabled]);
+
+  useEffect(() => {
+    return () => {
+      if (layerRef.current) {
+        layerRef.current.setMap(null);
+        layerRef.current = null;
+      }
+    };
+  }, []);
 
   return null;
 };
@@ -519,19 +575,16 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
                       return `${i === 0 ? 'M' : 'L'} ${pt.x.toFixed(1)} ${pt.y.toFixed(1)}`;
                     })
                     .join(' ');
-                  const segColor =
-                    seg.speed === 'TRAFFIC_JAM'
-                      ? '#ef4444'
-                      : seg.speed === 'SLOW'
-                      ? '#facc15'
-                      : '#22c55e';
+                  const isJam = seg.speed === 'TRAFFIC_JAM';
+                  const isSlow = seg.speed === 'SLOW';
+                  const segColor = isJam ? '#ef4444' : isSlow ? '#facc15' : '#22c55e';
                   return (
                     <path
                       key={`canvas-tseg-${idx}`}
                       d={segD}
                       fill="none"
                       stroke={segColor}
-                      strokeWidth="5.5"
+                      strokeWidth={isJam ? '6.5' : isSlow ? '6' : '5.5'}
                       strokeLinecap="round"
                       strokeLinejoin="round"
                     />
@@ -586,6 +639,7 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
         {mode === 'tourist' &&
           selectedRoute?.touristAttractions?.map((poi, idx) => {
             const pt = project(poi.coords);
+            const distKm = getAttractionDistanceFromStartKm(poi, origin || selectedRoute?.path?.[0]);
             return (
               <g
                 key={poi.id}
@@ -593,6 +647,10 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
                 className="cursor-pointer group"
                 onClick={() => onMarkerClick(poi, 'attraction')}
               >
+                <title>
+                  {poi.stopOrder ?? idx + 1}. {poi.name}
+                  {distKm !== null ? ` (${distKm.toFixed(1)} km from starting point)` : ''}
+                </title>
                 <circle r="11" fill="#d97706" stroke="#ffffff" strokeWidth="1.75" />
                 <text x="0" y="3.5" textAnchor="middle" fill="#ffffff" fontSize="9" fontWeight="bold">
                   {poi.stopOrder ?? idx + 1}
@@ -696,9 +754,9 @@ const FallbackCanvasMap: React.FC<MapComponentProps & { onMarkerClick: (item: an
           </div>
           <div className="flex items-center gap-1.5 col-span-2 pt-1 mt-0.5 border-t border-slate-800">
             <span className="w-2.5 h-2.5 rounded-full bg-green-500"></span>
-            <span>No Traffic</span>
+            <span>Least Traffic</span>
             <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 ml-2"></span>
-            <span>Lesser</span>
+            <span>Less Heavy</span>
             <span className="w-2.5 h-2.5 rounded-full bg-red-500 ml-2"></span>
             <span>Heavy</span>
           </div>
@@ -795,6 +853,7 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
   const activeTrackerPos = carPosition || gpsPosition || null;
   const [fitOverviewTrigger, setFitOverviewTrigger] = useState(0);
   const [headingUp, setHeadingUp] = useState(false);
+  const [showTrafficLayer, setShowTrafficLayer] = useState(true);
 
   const effectiveTrafficSegments = useMemo(() => {
     if (!selectedRoute?.path || selectedRoute.path.length < 2) return [];
@@ -805,6 +864,19 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
       selectedRoute.trafficSegments
     );
   }, [selectedRoute]);
+
+  const trafficBreakdownKm = useMemo(() => {
+    let clearKm = 0;
+    let slowKm = 0;
+    let jamKm = 0;
+    effectiveTrafficSegments.forEach((seg) => {
+      const len = computePathLengthKm(seg.path);
+      if (seg.speed === 'TRAFFIC_JAM') jamKm += len;
+      else if (seg.speed === 'SLOW') slowKm += len;
+      else clearKm += len;
+    });
+    return { clearKm, slowKm, jamKm };
+  }, [effectiveTrafficSegments]);
 
   const splitPolyline = useMemo(() => {
     if (
@@ -827,26 +899,40 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
       ...selectedRoute.path.slice(match.nearestSegmentIdx + 1),
     ];
 
-    // Slice traffic segments from snappedCoords onward so ahead route retains Green/Yellow/Red traffic colors
-    let remainingTrafficSegments: TrafficSegment[] = [];
+    // Slice traffic segments using exact point-to-segment projection so upcoming route keeps exact red/yellow/green transitions
+    const remainingTrafficSegments: TrafficSegment[] = [];
     if (effectiveTrafficSegments.length > 0) {
       let bestSegIdx = 0;
-      let bestPtIdx = 0;
-      let bestDist = Infinity;
+      let bestEdgeIdx = 0;
+      let bestDistSq = Infinity;
+      const cosLat = Math.cos((match.snappedCoords.lat * Math.PI) / 180);
+
       effectiveTrafficSegments.forEach((seg, sIdx) => {
-        seg.path.forEach((pt, pIdx) => {
-          const d = getDistanceKm(match.snappedCoords, pt);
-          if (d < bestDist) {
-            bestDist = d;
+        for (let i = 0; i < seg.path.length - 1; i++) {
+          const a = seg.path[i];
+          const b = seg.path[i + 1];
+          const ax = (a.lng - match.snappedCoords.lng) * cosLat;
+          const ay = a.lat - match.snappedCoords.lat;
+          const bx = (b.lng - match.snappedCoords.lng) * cosLat;
+          const by = b.lat - match.snappedCoords.lat;
+          const dx = bx - ax;
+          const dy = by - ay;
+          const lenSq = dx * dx + dy * dy;
+          const t = lenSq > 1e-12 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / lenSq)) : 0;
+          const px = ax + t * dx;
+          const py = ay + t * dy;
+          const dSq = px * px + py * py;
+          if (dSq < bestDistSq) {
+            bestDistSq = dSq;
             bestSegIdx = sIdx;
-            bestPtIdx = pIdx;
+            bestEdgeIdx = i;
           }
-        });
+        }
       });
 
       const firstSlicedPath = [
         match.snappedCoords,
-        ...effectiveTrafficSegments[bestSegIdx].path.slice(bestPtIdx + 1),
+        ...effectiveTrafficSegments[bestSegIdx].path.slice(bestEdgeIdx + 1),
       ];
       if (firstSlicedPath.length >= 2) {
         remainingTrafficSegments.push({
@@ -869,6 +955,7 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
     photoUrl?: string;
     highlights?: string[];
     suggestedStay?: number;
+    distanceFromStartKm?: number | null;
     rawPoi?: TouristAttraction;
   } | null>(null);
 
@@ -883,20 +970,23 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
       typeof selectedAttraction.rating === 'number'
         ? `${selectedAttraction.rating.toFixed(1)} ★${typeof selectedAttraction.reviewsCount === 'number' ? ` (${selectedAttraction.reviewsCount.toLocaleString()})` : ''}`
         : undefined;
-    const routeProgressText =
-      selectedAttraction.onRouteKm !== undefined ? ` • ${selectedAttraction.onRouteKm} km along route` : '';
+    const distFromStartKm = getAttractionDistanceFromStartKm(
+      selectedAttraction,
+      origin || selectedRoute?.path?.[0]
+    );
     setActiveInfoWindow({
       position: selectedAttraction.coords,
       title: selectedAttraction.name,
-      description: `${selectedAttraction.description} (Stay: ~${selectedAttraction.suggestedStayMinutes} mins${routeProgressText})`,
+      description: `${selectedAttraction.description} (Stay: ~${selectedAttraction.suggestedStayMinutes} mins)`,
       category: `${getTouristIcon(selectedAttraction.category)} ${selectedAttraction.category.toUpperCase()}`,
       badge: ratingBadge,
       photoUrl: selectedAttraction.photoUrl,
       highlights: selectedAttraction.highlights,
       suggestedStay: selectedAttraction.suggestedStayMinutes,
+      distanceFromStartKm: distFromStartKm,
       rawPoi: selectedAttraction,
     });
-  }, [selectedAttraction]);
+  }, [selectedAttraction, origin, selectedRoute]);
 
   const handleMarkerClick = (item: any, type: string) => {
     if (type === 'incident') {
@@ -913,17 +1003,20 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
         typeof item.rating === 'number'
           ? `${item.rating.toFixed(1)} ★${typeof item.reviewsCount === 'number' ? ` (${item.reviewsCount.toLocaleString()})` : ''}`
           : undefined;
-      const routeProgressText =
-        item.onRouteKm !== undefined ? ` • ${item.onRouteKm} km along route` : '';
+      const distFromStartKm = getAttractionDistanceFromStartKm(
+        item,
+        origin || selectedRoute?.path?.[0]
+      );
       setActiveInfoWindow({
         position: item.coords,
         title: item.name,
-        description: `${item.description} (Stay: ~${item.suggestedStayMinutes} mins${routeProgressText})`,
+        description: `${item.description} (Stay: ~${item.suggestedStayMinutes} mins)`,
         category: `${getTouristIcon(item.category)} ${item.category.toUpperCase()}`,
         badge: ratingBadge,
         photoUrl: item.photoUrl,
         highlights: item.highlights,
         suggestedStay: item.suggestedStayMinutes,
+        distanceFromStartKm: distFromStartKm,
         rawPoi: item,
       });
       if (onSelectAttraction) onSelectAttraction(item);
@@ -969,6 +1062,9 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
           // Required attribution per Google Maps Platform instructions
           internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         >
+          {/* Live Google Maps road-level red/yellow/green TrafficLayer underneath route overlay */}
+          <GoogleMapTrafficLayer enabled={showTrafficLayer} />
+
           {/* Main Map Camera Controller to dynamically fit route or follow live GPS */}
           <MainMapCameraController
             center={center}
@@ -1046,11 +1142,15 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
             {mode === 'tourist' &&
               selectedRoute?.touristAttractions?.map((poi, idx) => {
                 const stopNum = poi.stopOrder ?? idx + 1;
+                const distFromStartKm = getAttractionDistanceFromStartKm(
+                  poi,
+                  origin || selectedRoute?.path?.[0]
+                );
                 return (
                   <AdvancedMarker
                     key={poi.id}
                     position={poi.coords}
-                    title={`Stop #${stopNum}: ${poi.name} (${poi.category})`}
+                    title={`Stop #${stopNum}: ${poi.name} (${poi.category})${distFromStartKm !== null ? ` • ${distFromStartKm.toFixed(1)} km from start` : ''}`}
                     zIndex={70}
                     onClick={() => handleMarkerClick(poi, 'attraction')}
                   >
@@ -1065,8 +1165,13 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                           {stopNum}
                         </span>
                       </div>
-                      <span className="text-[10px] bg-slate-900/95 text-amber-200 px-2 py-0.5 rounded-md border border-amber-500/40 whitespace-nowrap mt-1 font-semibold shadow-md">
+                      <span className="text-[11px] bg-slate-900/95 text-amber-200 px-2.5 py-0.5 rounded-md border border-amber-500/40 whitespace-nowrap mt-1 font-semibold shadow-md">
                         {stopNum}. {poi.name.split(' ').slice(0, 2).join(' ')}
+                        {distFromStartKm !== null ? (
+                          <span className="text-xs font-extrabold text-sky-300 ml-1.5">
+                            • {distFromStartKm.toFixed(1)} km
+                          </span>
+                        ) : null}
                       </span>
                     </div>
                   </AdvancedMarker>
@@ -1130,29 +1235,27 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                         zIndex={2}
                       />
                       {splitPolyline.remainingTrafficSegments.length > 0 ? (
-                        splitPolyline.remainingTrafficSegments.map((seg, idx) => (
-                          <GoogleMapPolyline
-                            key={`rem-tseg-${idx}`}
-                            path={seg.path}
-                            color={
-                              seg.speed === 'TRAFFIC_JAM'
-                                ? '#ef4444'
-                                : seg.speed === 'SLOW'
-                                ? '#facc15'
-                                : '#22c55e'
-                            }
-                            weight={6}
-                            opacity={0.96}
-                            zIndex={3 + idx}
-                          />
-                        ))
+                        splitPolyline.remainingTrafficSegments.map((seg, idx) => {
+                          const isJam = seg.speed === 'TRAFFIC_JAM';
+                          const isSlow = seg.speed === 'SLOW';
+                          return (
+                            <GoogleMapPolyline
+                              key={`rem-tseg-${idx}`}
+                              path={seg.path}
+                              color={isJam ? '#ef4444' : isSlow ? '#facc15' : '#22c55e'}
+                              weight={isJam ? 7 : isSlow ? 6.5 : 6}
+                              opacity={0.97}
+                              zIndex={(isJam ? 200 : isSlow ? 100 : 10) + idx}
+                            />
+                          );
+                        })
                       ) : (
                         <GoogleMapPolyline
                           path={splitPolyline.remaining}
                           color="#22c55e"
                           weight={6}
                           opacity={0.95}
-                          zIndex={3}
+                          zIndex={10}
                         />
                       )}
                     </>
@@ -1161,22 +1264,20 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
               ) : effectiveTrafficSegments.length > 0 ? (
                 <>
                   <GoogleMapPolyline path={selectedRoute.path} color="#0f172a" weight={9} opacity={0.85} zIndex={1} />
-                  {effectiveTrafficSegments.map((seg, idx) => (
-                    <GoogleMapPolyline
-                      key={`tseg-${idx}`}
-                      path={seg.path}
-                      color={
-                        seg.speed === 'TRAFFIC_JAM'
-                          ? '#ef4444'
-                          : seg.speed === 'SLOW'
-                          ? '#facc15'
-                          : '#22c55e'
-                      }
-                      weight={6}
-                      opacity={0.96}
-                      zIndex={2 + idx}
-                    />
-                  ))}
+                  {effectiveTrafficSegments.map((seg, idx) => {
+                    const isJam = seg.speed === 'TRAFFIC_JAM';
+                    const isSlow = seg.speed === 'SLOW';
+                    return (
+                      <GoogleMapPolyline
+                        key={`tseg-${idx}`}
+                        path={seg.path}
+                        color={isJam ? '#ef4444' : isSlow ? '#facc15' : '#22c55e'}
+                        weight={isJam ? 7 : isSlow ? 6.5 : 6}
+                        opacity={0.97}
+                        zIndex={(isJam ? 200 : isSlow ? 100 : 10) + idx}
+                      />
+                    );
+                  })}
                 </>
               ) : (
                 <GoogleMapPolyline
@@ -1236,6 +1337,12 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                   <h4 className="font-bold text-sm text-slate-900 leading-tight mb-1">
                     {activeInfoWindow.title}
                   </h4>
+                  {activeInfoWindow.distanceFromStartKm !== undefined &&
+                    activeInfoWindow.distanceFromStartKm !== null && (
+                      <div className="inline-flex items-center gap-1 text-xs font-extrabold text-sky-800 bg-sky-100 border border-sky-300 px-2.5 py-1 rounded-md mb-2">
+                        <span>📍 {activeInfoWindow.distanceFromStartKm.toFixed(1)} km from starting point</span>
+                      </div>
+                    )}
                   <p className="text-xs text-slate-600 leading-normal mb-1.5 line-clamp-3">
                     {activeInfoWindow.description}
                   </p>
@@ -1348,27 +1455,56 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                 <span className="text-[10px] uppercase tracking-wider text-slate-400 font-bold flex items-center gap-1.5">
                   <span
                     className={`w-2 h-2 rounded-full ${
-                      selectedRoute.trafficDataSource === 'estimated'
+                      selectedRoute.trafficDataSource === 'estimated' && !showTrafficLayer
                         ? 'bg-amber-400'
                         : 'bg-emerald-400 animate-pulse'
                     }`}
                   />
-                  {selectedRoute.trafficDataSource === 'estimated'
-                    ? 'Route Flow (Estimated):'
-                    : 'Your Route Live Traffic:'}
+                  {selectedRoute.trafficDataSource === 'live_google_segments'
+                    ? 'Live Traffic:'
+                    : selectedRoute.trafficDataSource === 'live_google_duration'
+                    ? showTrafficLayer
+                      ? 'Live Traffic Map + ETA:'
+                      : 'Live Traffic ETA:'
+                    : showTrafficLayer
+                    ? 'Live Traffic Map:'
+                    : 'Route Flow (Estimated):'}
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-green-500 shadow-sm shadow-green-500/50" />
-                  <span>No Traffic</span>
+                  <span>
+                    Clear
+                    {selectedRoute.trafficDataSource === 'live_google_segments' && trafficBreakdownKm.clearKm > 0
+                      ? ` ${trafficBreakdownKm.clearKm.toFixed(1)} km`
+                      : ''}
+                  </span>
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-yellow-400 shadow-sm shadow-yellow-400/50" />
-                  <span>Lesser Traffic</span>
+                  <span>
+                    Slow
+                    {selectedRoute.trafficDataSource === 'live_google_segments' && trafficBreakdownKm.slowKm > 0
+                      ? ` ${trafficBreakdownKm.slowKm.toFixed(1)} km`
+                      : ''}
+                  </span>
                 </span>
                 <span className="flex items-center gap-1.5">
                   <span className="w-2.5 h-2.5 rounded-full bg-red-500 shadow-sm shadow-red-500/50" />
-                  <span>Heavy Traffic</span>
+                  <span>
+                    Heavy
+                    {selectedRoute.trafficDataSource === 'live_google_segments' && trafficBreakdownKm.jamKm > 0
+                      ? ` ${trafficBreakdownKm.jamKm.toFixed(1)} km`
+                      : ''}
+                  </span>
                 </span>
+                {selectedRoute.clearTrafficPercent !== undefined && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 border border-slate-700 font-bold">
+                    {selectedRoute.clearTrafficPercent}% Clear
+                    {(selectedRoute.trafficDelayMinutes ?? 0) > 0
+                      ? ` • +${selectedRoute.trafficDelayMinutes}m`
+                      : ''}
+                  </span>
+                )}
                 {selectedRoute.trafficUpdatedAt && (
                   <span className="text-[10px] font-mono text-slate-400">
                     {selectedRoute.trafficUpdatedAt}
@@ -1389,6 +1525,20 @@ export const MapComponent: React.FC<MapComponentProps> = (props) => {
                   <span>Start Live Nav</span>
                 </button>
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowTrafficLayer((prev) => !prev)}
+                className={`px-3 py-2 rounded-xl border text-xs font-bold shadow-xl backdrop-blur-md flex items-center gap-1.5 transition-all cursor-pointer ${
+                  showTrafficLayer
+                    ? 'bg-emerald-950/90 border-emerald-500/60 text-emerald-200 hover:bg-emerald-900/90'
+                    : 'bg-slate-900/95 border-slate-700 text-slate-300 hover:bg-slate-800'
+                }`}
+                title="Toggle live Google Maps street traffic layer (red = heavy, yellow = slow, green = clear)"
+              >
+                <Layers className={`w-3.5 h-3.5 ${showTrafficLayer ? 'text-emerald-400' : 'text-slate-400'}`} />
+                <span>{showTrafficLayer ? 'Live Traffic Map: ON' : 'Live Traffic Map: OFF'}</span>
+              </button>
 
               {onToggleGpsTracking && (
                 <button

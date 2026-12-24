@@ -19,6 +19,210 @@ import commuterBoulevardImg from '../assets/images/mode_commuter_boulevard_17962
 // Cache only verified Google Places attraction results so early pre-SDK runs never lock in fallbacks
 const attractionCache: Record<string, TouristAttraction[]> = {};
 const hospitalCache: Record<string, EmergencyAmenity[]> = {};
+const roadDistFromOriginCache: Record<string, number> = {};
+const emergencyPickedRouteCache = new Map<string, RouteOption>();
+
+function getOdCacheKey(origin: Coordinates, destination: Coordinates): string {
+  return `${origin.lat.toFixed(3)},${origin.lng.toFixed(3)}->${destination.lat.toFixed(3)},${destination.lng.toFixed(3)}`;
+}
+
+/**
+ * Computes lateral corridor via-points to force discovery of parallel streets,
+ * urban cut-through shortcuts, and bypass arteries with real live traffic.
+ */
+function buildCorridorViaPoints(origin: Coordinates, destination: Coordinates) {
+  const dLat = destination.lat - origin.lat;
+  const dLng = destination.lng - origin.lng;
+  const latScaleKm = 111.32;
+  const lngScaleKm = 111.32 * Math.max(0.2, Math.cos((origin.lat * Math.PI) / 180));
+  const vxKm = dLng * lngScaleKm;
+  const vyKm = dLat * latScaleKm;
+  const normKm = Math.max(0.2, Math.hypot(vxKm, vyKm));
+  const px = -vyKm / normKm;
+  const py = vxKm / normKm;
+  const offsetKm = Math.max(0.32, Math.min(2.0, normKm * 0.16));
+
+  const offsetPoint = (tFrac: number, signedKm: number): Coordinates => ({
+    lat: origin.lat + dLat * tFrac + (py * signedKm) / latScaleKm,
+    lng: origin.lng + dLng * tFrac + (px * signedKm) / lngScaleKm,
+  });
+
+  return {
+    leftShortcut: offsetPoint(0.45, offsetKm),
+    rightShortcut: offsetPoint(0.55, -offsetKm),
+    tightLeftCut: offsetPoint(0.5, offsetKm * 0.52),
+    tightRightCut: offsetPoint(0.5, -offsetKm * 0.52),
+  };
+}
+
+/**
+ * Checks whether two route polylines follow essentially the same physical corridor.
+ */
+function areRoutesCorridorSimilar(r1: RouteOption, r2: RouteOption): boolean {
+  if (!r1.path || r1.path.length < 2 || !r2.path || r2.path.length < 2) {
+    return (
+      Math.abs(r1.distanceKm - r2.distanceKm) < 0.25 &&
+      Math.abs(r1.durationMinutes - r2.durationMinutes) <= 1
+    );
+  }
+  const sampleFracs = [0.2, 0.35, 0.5, 0.65, 0.8];
+  let sumDistKm = 0;
+  let maxDistKm = 0;
+  for (const f of sampleFracs) {
+    const pt = r1.path[Math.min(r1.path.length - 1, Math.floor(f * (r1.path.length - 1)))];
+    const d = minDistanceToPolylineKm(pt, r2.path);
+    sumDistKm += d;
+    if (d > maxDistKm) maxDistKm = d;
+  }
+  const avgDistKm = sumDistKm / sampleFracs.length;
+  return avgDistKm < 0.14 && maxDistKm < 0.28 && Math.abs(r1.distanceKm - r2.distanceKm) < 0.4;
+}
+
+/**
+ * Computes the accurate real-road driving distance (in km) from `origin` directly
+ * to every tourist attraction in a single batch using Google RouteMatrix, with
+ * DistanceMatrixService and OSRM Table API fallbacks.
+ */
+async function enrichAttractionsWithRoadDistanceFromOrigin(
+  origin: Coordinates,
+  attractions: TouristAttraction[]
+): Promise<TouristAttraction[]> {
+  if (!attractions || attractions.length === 0) return attractions;
+
+  const originKey = `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)}`;
+  const resolvedKm = new Map<string, number>();
+  const uncached: TouristAttraction[] = [];
+
+  for (const poi of attractions) {
+    const k = `${originKey}|${poi.id}`;
+    if (typeof roadDistFromOriginCache[k] === 'number') {
+      resolvedKm.set(poi.id, roadDistFromOriginCache[k]);
+    } else {
+      uncached.push(poi);
+    }
+  }
+
+  if (uncached.length > 0) {
+    let fetchedMatrix = false;
+    try {
+      if (typeof window !== 'undefined' && typeof (window as any).google?.maps?.importLibrary === 'function') {
+        const { RouteMatrix } = (await (window as any).google.maps.importLibrary(
+          'routes'
+        )) as google.maps.RoutesLibrary;
+        if (RouteMatrix && typeof RouteMatrix.computeRouteMatrix === 'function') {
+          const { matrix } = await RouteMatrix.computeRouteMatrix({
+            origins: [{ lat: origin.lat, lng: origin.lng }],
+            destinations: uncached.map((a) => ({ lat: a.coords.lat, lng: a.coords.lng })),
+            travelMode: 'DRIVING',
+            fields: ['distanceMeters', 'condition'],
+            internalUsageAttributionIds: ['gmp_mcp_codeassist_v1_aistudio'],
+          });
+          const items = matrix?.rows?.[0]?.items || [];
+          if (items.length === uncached.length) {
+            let validCount = 0;
+            items.forEach((item, idx) => {
+              if (typeof item.distanceMeters === 'number' && item.distanceMeters >= 0) {
+                const km = parseFloat((item.distanceMeters / 1000).toFixed(1));
+                const poi = uncached[idx];
+                resolvedKm.set(poi.id, km);
+                roadDistFromOriginCache[`${originKey}|${poi.id}`] = km;
+                validCount++;
+              }
+            });
+            if (validCount > 0) fetchedMatrix = true;
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('RouteMatrix distance lookup skipped, trying DistanceMatrixService:', err);
+    }
+
+    if (!fetchedMatrix) {
+      try {
+        if (typeof window !== 'undefined' && (window as any).google?.maps?.DistanceMatrixService) {
+          const svc = new (window as any).google.maps.DistanceMatrixService();
+          const dmRes: google.maps.DistanceMatrixResponse | null = await new Promise((resolve) => {
+            svc.getDistanceMatrix(
+              {
+                origins: [new (window as any).google.maps.LatLng(origin.lat, origin.lng)],
+                destinations: uncached.map(
+                  (a) => new (window as any).google.maps.LatLng(a.coords.lat, a.coords.lng)
+                ),
+                travelMode: (window as any).google.maps.TravelMode.DRIVING,
+              },
+              (res: google.maps.DistanceMatrixResponse | null, status: string) => {
+                resolve(status === 'OK' ? res : null);
+              }
+            );
+          });
+          const elements = dmRes?.rows?.[0]?.elements || [];
+          if (elements.length === uncached.length) {
+            let validCount = 0;
+            elements.forEach((el, idx) => {
+              if (el?.status === 'OK' && typeof el.distance?.value === 'number') {
+                const km = parseFloat((el.distance.value / 1000).toFixed(1));
+                const poi = uncached[idx];
+                resolvedKm.set(poi.id, km);
+                roadDistFromOriginCache[`${originKey}|${poi.id}`] = km;
+                validCount++;
+              }
+            });
+            if (validCount > 0) fetchedMatrix = true;
+          }
+        }
+      } catch {
+        // Ignore and try OSRM Table fallback
+      }
+    }
+
+    if (!fetchedMatrix) {
+      try {
+        const coordsStr = [
+          `${origin.lng},${origin.lat}`,
+          ...uncached.map((a) => `${a.coords.lng},${a.coords.lat}`),
+        ].join(';');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 4000);
+        const res = await fetch(
+          `https://router.project-osrm.org/table/v1/driving/${coordsStr}?sources=0&annotations=distance`,
+          { signal: controller.signal }
+        );
+        clearTimeout(timer);
+        if (res.ok) {
+          const data = await res.json();
+          const distancesRow: Array<number | null> = data?.distances?.[0];
+          if (Array.isArray(distancesRow) && distancesRow.length === uncached.length + 1) {
+            uncached.forEach((poi, idx) => {
+              const meters = distancesRow[idx + 1];
+              if (typeof meters === 'number' && Number.isFinite(meters) && meters >= 0) {
+                const km = parseFloat((meters / 1000).toFixed(1));
+                resolvedKm.set(poi.id, km);
+                roadDistFromOriginCache[`${originKey}|${poi.id}`] = km;
+              }
+            });
+          }
+        }
+      } catch {
+        // Keep Haversine fallback
+      }
+    }
+  }
+
+  return attractions.map((poi) => {
+    const matrixKm = resolvedKm.get(poi.id);
+    if (typeof matrixKm === 'number') {
+      return {
+        ...poi,
+        distanceFromStartKm: matrixKm,
+      };
+    }
+    const directKm = parseFloat(getDistanceKm(origin, poi.coords).toFixed(1));
+    return {
+      ...poi,
+      distanceFromStartKm: directKm,
+    };
+  });
+}
 
 /**
  * Safely converts google.maps.LatLng, LatLngAltitude, or LatLngLiteral into plain Coordinates.
@@ -41,6 +245,7 @@ interface DirectionsQueryParams {
   origin: Coordinates;
   destination: Coordinates;
   waypoints?: Coordinates[];
+  viaWaypoints?: Coordinates[];
   avoidTolls?: boolean;
   avoidHighways?: boolean;
   trafficAware?: boolean;
@@ -70,14 +275,23 @@ async function queryGoogleComputeRoutes(
       return null;
     }
 
-    const hasWaypoints = Boolean(params.waypoints && params.waypoints.length > 0);
-    const canOptimizeOrder = Boolean(params.optimizeWaypoints && params.waypoints && params.waypoints.length > 1);
+    const hasStopWaypoints = Boolean(params.waypoints && params.waypoints.length > 0);
+    const hasViaWaypoints = Boolean(params.viaWaypoints && params.viaWaypoints.length > 0);
+    const hasWaypoints = hasStopWaypoints || hasViaWaypoints;
+    const canOptimizeOrder = Boolean(
+      params.optimizeWaypoints && !hasViaWaypoints && params.waypoints && params.waypoints.length > 1
+    );
     const wantAlternatives =
       params.computeAlternatives !== undefined ? params.computeAlternatives && !hasWaypoints : !hasWaypoints && !params.referenceRoute;
 
     const buildRequest = (opts: {
       trafficTier: 'optimal' | 'aware' | 'unaware';
       includeTrafficPolyline: boolean;
+      includeSpeedPaths: boolean;
+      includeTravelAdvisory: boolean;
+      includeRouteLabels: boolean;
+      includeLegSpeedPaths: boolean;
+      includeLegTravelAdvisory: boolean;
       highQualityPolyline: boolean;
       withOrderOptimization: boolean;
       includeReferenceRoute: boolean;
@@ -92,10 +306,19 @@ async function queryGoogleComputeRoutes(
         'warnings',
       ];
 
-      if (opts.includeTrafficPolyline) {
-        fields.push('speedPaths', 'legs.speedPaths');
+      if (opts.includeTrafficPolyline && opts.includeSpeedPaths) {
+        fields.push('speedPaths');
+        if (opts.includeLegSpeedPaths) {
+          fields.push('legs.speedPaths');
+        }
       }
-      if (!hasWaypoints) {
+      if (opts.includeTravelAdvisory && opts.trafficTier !== 'unaware') {
+        fields.push('travelAdvisory');
+        if (opts.includeLegTravelAdvisory) {
+          fields.push('legs.travelAdvisory');
+        }
+      }
+      if (opts.includeRouteLabels && !hasWaypoints) {
         fields.push('routeLabels');
       }
       if (opts.withOrderOptimization) {
@@ -123,10 +346,9 @@ async function queryGoogleComputeRoutes(
         req.optimizeWaypointOrder = true;
       }
 
-      // Note: Omitting departureTime lets Google server evaluate exact live traffic "now" with zero client clock skew
+      // Omit departureTime and trafficModel so Google server evaluates exact live traffic "now" with zero client clock skew
       if (opts.trafficTier === 'optimal') {
         req.routingPreference = 'TRAFFIC_AWARE_OPTIMAL';
-        req.trafficModel = 'bestguess';
       } else if (opts.trafficTier === 'aware') {
         req.routingPreference = 'TRAFFIC_AWARE';
       } else {
@@ -141,11 +363,16 @@ async function queryGoogleComputeRoutes(
         req.requestedReferenceRoutes = [params.referenceRoute];
       }
 
-      if (params.waypoints && params.waypoints.length > 0) {
-        req.intermediates = params.waypoints.map((wp) => ({
+      if (hasStopWaypoints || hasViaWaypoints) {
+        const stopList: google.maps.routes.Waypoint[] = (params.waypoints || []).map((wp) => ({
           location: { lat: wp.lat, lng: wp.lng },
           vehicleStopover: true,
         }));
+        const viaList: google.maps.routes.Waypoint[] = (params.viaWaypoints || []).map((wp) => ({
+          location: { lat: wp.lat, lng: wp.lng },
+          via: true,
+        }));
+        req.intermediates = [...stopList, ...viaList];
       }
       return req;
     };
@@ -153,6 +380,11 @@ async function queryGoogleComputeRoutes(
     const runTier = async (opts: {
       trafficTier: 'optimal' | 'aware' | 'unaware';
       includeTrafficPolyline: boolean;
+      includeSpeedPaths: boolean;
+      includeTravelAdvisory: boolean;
+      includeRouteLabels: boolean;
+      includeLegSpeedPaths: boolean;
+      includeLegTravelAdvisory: boolean;
       highQualityPolyline: boolean;
       withOrderOptimization: boolean;
       includeReferenceRoute: boolean;
@@ -169,29 +401,79 @@ async function queryGoogleComputeRoutes(
     if (params.trafficAware) {
       const tiers = [
         {
+          // Tier 1: Most accurate live traffic + full route & leg traffic polylines
           trafficTier: canOptimizeOrder ? ('aware' as const) : ('optimal' as const),
           includeTrafficPolyline: true,
+          includeSpeedPaths: true,
+          includeTravelAdvisory: true,
+          includeRouteLabels: true,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: false,
           highQualityPolyline: !hasWaypoints,
           withOrderOptimization: canOptimizeOrder,
           includeReferenceRoute: Boolean(params.referenceRoute && !hasWaypoints),
         },
         {
+          // Tier 2: Standard TRAFFIC_AWARE with both speedPaths and travelAdvisory
           trafficTier: 'aware' as const,
           includeTrafficPolyline: true,
-          highQualityPolyline: false,
-          withOrderOptimization: canOptimizeOrder,
-          includeReferenceRoute: Boolean(params.referenceRoute && !hasWaypoints),
-        },
-        {
-          trafficTier: 'aware' as const,
-          includeTrafficPolyline: false,
+          includeSpeedPaths: true,
+          includeTravelAdvisory: true,
+          includeRouteLabels: false,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: false,
           highQualityPolyline: false,
           withOrderOptimization: canOptimizeOrder,
           includeReferenceRoute: false,
         },
         {
+          // Tier 3: Official JS SDK shorthand (TRAFFIC_ON_POLYLINE + speedPaths only)
+          trafficTier: 'aware' as const,
+          includeTrafficPolyline: true,
+          includeSpeedPaths: true,
+          includeTravelAdvisory: false,
+          includeRouteLabels: false,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: false,
+          highQualityPolyline: false,
+          withOrderOptimization: false,
+          includeReferenceRoute: false,
+        },
+        {
+          // Tier 4: Exact speedReadingIntervals mapped onto path (keeps TRAFFIC_ON_POLYLINE active!)
+          trafficTier: 'aware' as const,
+          includeTrafficPolyline: true,
+          includeSpeedPaths: false,
+          includeTravelAdvisory: true,
+          includeRouteLabels: false,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: true,
+          highQualityPolyline: false,
+          withOrderOptimization: canOptimizeOrder,
+          includeReferenceRoute: false,
+        },
+        {
+          // Tier 5: Live traffic duration ETA without per-segment polyline computation
+          trafficTier: 'aware' as const,
+          includeTrafficPolyline: false,
+          includeSpeedPaths: false,
+          includeTravelAdvisory: false,
+          includeRouteLabels: false,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: false,
+          highQualityPolyline: false,
+          withOrderOptimization: canOptimizeOrder,
+          includeReferenceRoute: false,
+        },
+        {
+          // Tier 6: Static unaware fallback
           trafficTier: 'unaware' as const,
           includeTrafficPolyline: false,
+          includeSpeedPaths: false,
+          includeTravelAdvisory: false,
+          includeRouteLabels: false,
+          includeLegSpeedPaths: false,
+          includeLegTravelAdvisory: false,
           highQualityPolyline: false,
           withOrderOptimization: false,
           includeReferenceRoute: false,
@@ -210,6 +492,11 @@ async function queryGoogleComputeRoutes(
       const result = await runTier({
         trafficTier: 'unaware',
         includeTrafficPolyline: false,
+        includeSpeedPaths: false,
+        includeTravelAdvisory: false,
+        includeRouteLabels: false,
+        includeLegSpeedPaths: false,
+        includeLegTravelAdvisory: false,
         highQualityPolyline: false,
         withOrderOptimization: canOptimizeOrder,
         includeReferenceRoute: false,
@@ -235,11 +522,14 @@ function queryGoogleDirections(
   return new Promise((resolve) => {
     try {
       const service = new (window as any).google.maps.DirectionsService();
+      const hasLegacyIntermediates =
+        (params.waypoints && params.waypoints.length > 0) ||
+        (params.viaWaypoints && params.viaWaypoints.length > 0);
       const req: any = {
         origin: new (window as any).google.maps.LatLng(params.origin.lat, params.origin.lng),
         destination: new (window as any).google.maps.LatLng(params.destination.lat, params.destination.lng),
         travelMode: (window as any).google.maps.TravelMode.DRIVING,
-        provideRouteAlternatives: !params.waypoints || params.waypoints.length === 0,
+        provideRouteAlternatives: !hasLegacyIntermediates,
         avoidTolls: !!params.avoidTolls,
         avoidHighways: !!params.avoidHighways,
         drivingOptions: {
@@ -248,12 +538,23 @@ function queryGoogleDirections(
         },
       };
 
-      if (params.waypoints && params.waypoints.length > 0) {
-        req.waypoints = params.waypoints.map((wp) => ({
-          location: new (window as any).google.maps.LatLng(wp.lat, wp.lng),
-          stopover: true,
-        }));
-        if (params.optimizeWaypoints && params.waypoints.length > 1) {
+      if (hasLegacyIntermediates) {
+        req.waypoints = [
+          ...(params.waypoints || []).map((wp) => ({
+            location: new (window as any).google.maps.LatLng(wp.lat, wp.lng),
+            stopover: true,
+          })),
+          ...(params.viaWaypoints || []).map((wp) => ({
+            location: new (window as any).google.maps.LatLng(wp.lat, wp.lng),
+            stopover: false,
+          })),
+        ];
+        if (
+          params.optimizeWaypoints &&
+          (!params.viaWaypoints || params.viaWaypoints.length === 0) &&
+          params.waypoints &&
+          params.waypoints.length > 1
+        ) {
           req.optimizeWaypoints = true;
         }
       }
@@ -279,6 +580,7 @@ async function queryOsrm(params: DirectionsQueryParams): Promise<any[]> {
     const coordsList: string[] = [
       `${params.origin.lng},${params.origin.lat}`,
       ...(params.waypoints || []).map((w) => `${w.lng},${w.lat}`),
+      ...(params.viaWaypoints || []).map((w) => `${w.lng},${w.lat}`),
       `${params.destination.lng},${params.destination.lat}`,
     ];
     const url = `https://router.project-osrm.org/route/v1/driving/${coordsList.join(';')}?overview=full&geometries=geojson&steps=true&alternatives=true`;
@@ -372,7 +674,15 @@ function parseModernGoogleRoute(
       ? optimizedIdx.map((idx) => rawStops[idx]).filter(Boolean)
       : rawStops;
 
+  let cumulativeLegDistMeters = 0;
+  const legDistancesFromStartKm: number[] = [];
+
   legs.forEach((leg, legIdx) => {
+    const legDistM =
+      leg.distanceMeters ||
+      (leg.steps || []).reduce((acc, st) => acc + (st.distanceMeters || 0), 0);
+    cumulativeLegDistMeters += legDistM;
+
     (leg.steps || []).forEach((st, stIdx) => {
       const stepDistM = st.distanceMeters || 0;
       const stepSec = Math.round((st.staticDurationMillis || 60000) / 1000);
@@ -399,6 +709,7 @@ function parseModernGoogleRoute(
 
     if (stops.length > 0 && legIdx < stops.length && legIdx < legs.length - 1) {
       const stopPoi = stops[legIdx];
+      legDistancesFromStartKm.push(parseFloat((cumulativeLegDistMeters / 1000).toFixed(1)));
       allSteps.push({
         instruction: formatAttractionStopInstruction(stopPoi, legIdx, stops.length),
         distance: '0 m',
@@ -421,7 +732,18 @@ function parseModernGoogleRoute(
     /\b(accident|crash|collision|closed|closure|blocked|emergency|incident|obstruction|road\s*work)\b/i.test(w)
   );
 
-  // Extract live speed segments from route-level speedPaths OR leg-level speedPaths
+  const normalizeTrafficSpeed = (rawSpeed: unknown): TrafficSegment['speed'] => {
+    const val = String(rawSpeed || '').trim().toUpperCase();
+    if (val === 'TRAFFIC_JAM' || val === 'JAM' || val === 'HEAVY') return 'TRAFFIC_JAM';
+    if (val === 'SLOW' || val === 'MODERATE') return 'SLOW';
+    return 'NORMAL';
+  };
+
+  // Extract live speed segments from:
+  // 1) route-level or leg-level speedPaths
+  // 2) route-level or leg-level travelAdvisory.speedReadingIntervals
+  // 3) native Route.createPolylines() speed details (when API populates internal traffic intervals)
+  // 4) per-leg live durationMillis vs staticDurationMillis (when API provides leg timing without polyline intervals)
   const rawSpeedPaths: google.maps.routes.SpeedPath[] =
     Array.isArray(gRoute.speedPaths) && gRoute.speedPaths.length > 0
       ? gRoute.speedPaths
@@ -432,23 +754,108 @@ function parseModernGoogleRoute(
   let slowWeight = 0;
   let jamWeight = 0;
   let totalWeight = 0;
+  let collectedRealIntervals = false;
 
-  for (const sp of rawSpeedPaths) {
-    const segPath: Coordinates[] = (sp.path || [])
-      .map((pt) => toCoords(pt))
-      .filter((pt): pt is Coordinates => pt !== null);
-    if (segPath.length < 2) continue;
-    const spd = (sp.speed === 'TRAFFIC_JAM' || sp.speed === 'SLOW' ? sp.speed : 'NORMAL') as TrafficSegment['speed'];
+  const pushMeasuredSegment = (segPath: Coordinates[], spd: TrafficSegment['speed'], isIntervalData: boolean) => {
+    if (segPath.length < 2) return;
     rawTrafficSegments.push({ path: segPath, speed: spd });
+    if (isIntervalData) collectedRealIntervals = true;
     const segLen = Math.max(0.005, computePathLengthKm(segPath));
     totalWeight += segLen;
     if (spd === 'NORMAL') clearWeight += segLen;
     else if (spd === 'SLOW') slowWeight += segLen;
     else jamWeight += segLen;
+  };
+
+  for (const sp of rawSpeedPaths) {
+    const segPath: Coordinates[] = (sp.path || [])
+      .map((pt) => toCoords(pt))
+      .filter((pt): pt is Coordinates => pt !== null);
+    pushMeasuredSegment(segPath, normalizeTrafficSpeed(sp.speed), true);
+  }
+
+  if (rawTrafficSegments.length === 0) {
+    const pushIntervalsForPath = (
+      basePath: Coordinates[],
+      intervals?: google.maps.routes.SpeedReadingInterval[] | null
+    ) => {
+      if (!intervals || intervals.length === 0 || basePath.length < 2) return;
+      for (const iv of intervals) {
+        const startIdx = Math.max(0, iv.startPolylinePointIndex ?? 0);
+        const endIdx = Math.min(basePath.length - 1, iv.endPolylinePointIndex ?? basePath.length - 1);
+        if (endIdx <= startIdx) continue;
+        const slice = basePath.slice(startIdx, endIdx + 1);
+        pushMeasuredSegment(slice, normalizeTrafficSpeed(iv.speed), true);
+      }
+    };
+
+    pushIntervalsForPath(overviewPath, gRoute.travelAdvisory?.speedReadingIntervals);
+
+    if (rawTrafficSegments.length === 0 && legs.length > 0) {
+      for (const leg of legs) {
+        const legPath = (leg.path || [])
+          .map((pt) => toCoords(pt))
+          .filter((pt): pt is Coordinates => pt !== null);
+        pushIntervalsForPath(legPath, leg.travelAdvisory?.speedReadingIntervals);
+      }
+    }
+  }
+
+  // Fallback extractor via Google's own Route.createPolylines() (never attached to map)
+  if (rawTrafficSegments.length === 0 && isLiveTrafficFromApi && typeof gRoute.createPolylines === 'function') {
+    try {
+      const capturedSpeeds: Array<TrafficSegment['speed'] | null> = [];
+      const nativePolys = gRoute.createPolylines({
+        polylineOptions: (defaults, details) => {
+          capturedSpeeds.push(details?.speed ? normalizeTrafficSpeed(details.speed) : null);
+          return defaults;
+        },
+      });
+      const hasAnySpeedMeta = capturedSpeeds.some((s) => s !== null);
+      if (hasAnySpeedMeta && nativePolys.length === capturedSpeeds.length) {
+        nativePolys.forEach((poly, idx) => {
+          const spd = capturedSpeeds[idx];
+          if (!spd) return;
+          const mvcPath = poly.getPath?.();
+          if (!mvcPath) return;
+          const pts: Coordinates[] = [];
+          for (let i = 0; i < mvcPath.getLength(); i++) {
+            const p = toCoords(mvcPath.getAt(i));
+            if (p) pts.push(p);
+          }
+          if (pts.length >= 2) {
+            pushMeasuredSegment(pts, spd, true);
+          }
+        });
+      }
+    } catch {
+      // Ignore if SDK build does not expose speed metadata on createPolylines
+    }
+  }
+
+  // Fallback per-leg live timing analysis if multi-leg route has durationMillis/staticDurationMillis without interval polylines
+  if (rawTrafficSegments.length === 0 && isLiveTrafficFromApi && legs.length > 1) {
+    for (const leg of legs) {
+      const legPath = (leg.path || [])
+        .map((pt) => toCoords(pt))
+        .filter((pt): pt is Coordinates => pt !== null);
+      if (legPath.length < 2) continue;
+      const legDur = leg.durationMillis || leg.staticDurationMillis || 0;
+      const legStatic = leg.staticDurationMillis || legDur;
+      const legDelaySec = Math.max(0, (legDur - legStatic) / 1000);
+      const legRatio = legStatic > 0 ? legDur / legStatic : 1;
+      const spd: TrafficSegment['speed'] =
+        legRatio >= 1.25 || legDelaySec >= 240
+          ? 'TRAFFIC_JAM'
+          : legRatio >= 1.07 || legDelaySec >= 60
+          ? 'SLOW'
+          : 'NORMAL';
+      pushMeasuredSegment(legPath, spd, false);
+    }
   }
 
   const delayRatio = staticDurationMs > 0 ? totalDurationMs / staticDurationMs : 1;
-  const hasLiveSegments = rawTrafficSegments.length > 0 && isLiveTrafficFromApi;
+  const hasLiveSegments = collectedRealIntervals && isLiveTrafficFromApi;
   const trafficDataSource: RouteOption['trafficDataSource'] = hasLiveSegments
     ? 'live_google_segments'
     : isLiveTrafficFromApi && totalDurationMs > 0
@@ -511,7 +918,10 @@ function parseModernGoogleRoute(
     trafficSegments: normalizedSegments,
     trafficDataSource,
     trafficUpdatedAt: formatTrafficTimestamp(),
-    touristAttractions: stops.length > 0 ? enrichOrderedStopsAlongPath(stops, overviewPath) : undefined,
+    touristAttractions:
+      stops.length > 0
+        ? enrichOrderedStopsAlongPath(stops, overviewPath, legDistancesFromStartKm, origin)
+        : undefined,
     emergencyAmenities: hospitals,
   };
 }
@@ -551,8 +961,13 @@ function parseGoogleRoute(
       ? legacyOrder.map((idx) => rawStops[idx]).filter(Boolean)
       : rawStops;
 
+  let cumulativeLegDistMeters = 0;
+  const legDistancesFromStartKm: number[] = [];
+
   legs.forEach((leg, legIdx) => {
-    totalDistanceMeters += leg.distance?.value || 0;
+    const legDistM = leg.distance?.value || 0;
+    totalDistanceMeters += legDistM;
+    cumulativeLegDistMeters += legDistM;
     const baseLegDur = leg.duration?.value || 0;
     const legInTrafficVal = (leg as any).duration_in_traffic?.value;
     if (typeof legInTrafficVal === 'number' && legInTrafficVal > 0) {
@@ -585,6 +1000,7 @@ function parseGoogleRoute(
 
     if (stops.length > 0 && legIdx < stops.length && legIdx < legs.length - 1) {
       const stopPoi = stops[legIdx];
+      legDistancesFromStartKm.push(parseFloat((cumulativeLegDistMeters / 1000).toFixed(1)));
       allSteps.push({
         instruction: formatAttractionStopInstruction(stopPoi, legIdx, stops.length),
         distance: '0 m',
@@ -622,6 +1038,39 @@ function parseGoogleRoute(
   const directKm = Math.max(0.2, getDistanceKm(startPt, endPt));
   const deviationPercent = Math.max(0, Math.round(((realDistKm / directKm) - 1) * 100));
 
+  const legacyTrafficSegments: TrafficSegment[] = [];
+  if (hasLiveDurationInTraffic && legs.length > 1) {
+    legs.forEach((leg) => {
+      const legSteps = leg.steps || [];
+      const legPath: Coordinates[] = [];
+      legSteps.forEach((st) => {
+        const stepPath = (st as any).path;
+        if (Array.isArray(stepPath)) {
+          stepPath.forEach((p: any) => legPath.push({ lat: p.lat(), lng: p.lng() }));
+        } else if (st.start_location) {
+          legPath.push({ lat: st.start_location.lat(), lng: st.start_location.lng() });
+        }
+      });
+      const lastSt = legSteps[legSteps.length - 1];
+      if (lastSt?.end_location) {
+        legPath.push({ lat: lastSt.end_location.lat(), lng: lastSt.end_location.lng() });
+      }
+      if (legPath.length >= 2) {
+        const legBase = leg.duration?.value || 0;
+        const legLive = (leg as any).duration_in_traffic?.value || legBase;
+        const legRatio = legBase > 0 ? legLive / legBase : 1;
+        const legDelaySec = Math.max(0, legLive - legBase);
+        const legSpd: TrafficSegment['speed'] =
+          legRatio >= 1.25 || legDelaySec >= 240
+            ? 'TRAFFIC_JAM'
+            : legRatio >= 1.07 || legDelaySec >= 60
+            ? 'SLOW'
+            : 'NORMAL';
+        legacyTrafficSegments.push({ path: legPath, speed: legSpd });
+      }
+    });
+  }
+
   return {
     id,
     name,
@@ -646,10 +1095,18 @@ function parseGoogleRoute(
     turnCount: allSteps.length,
     warnings,
     hasCrashOrClosure,
-    trafficSegments: buildTrafficSegmentsFromRoute(overviewPath, clearTrafficPercent, trafficLevel),
+    trafficSegments: buildTrafficSegmentsFromRoute(
+      overviewPath,
+      clearTrafficPercent,
+      trafficLevel,
+      legacyTrafficSegments
+    ),
     trafficDataSource: hasLiveDurationInTraffic ? 'live_google_duration' : 'estimated',
     trafficUpdatedAt: formatTrafficTimestamp(),
-    touristAttractions: stops.length > 0 ? enrichOrderedStopsAlongPath(stops, overviewPath) : undefined,
+    touristAttractions:
+      stops.length > 0
+        ? enrichOrderedStopsAlongPath(stops, overviewPath, legDistancesFromStartKm, startPt)
+        : undefined,
     emergencyAmenities: hospitals,
   };
 }
@@ -943,7 +1400,7 @@ export async function fetchRealRoadRoute(
     primary.trafficSegments.forEach((seg, idx) => {
       if (seg.speed === 'NORMAL' || seg.path.length < 2) return;
       const segLenKm = computePathLengthKm(seg.path);
-      if (seg.speed === 'SLOW' && segLenKm < 0.15) return;
+      if (seg.speed === 'SLOW' && segLenKm < 0.08) return;
 
       const midPt = seg.path[Math.floor(seg.path.length / 2)];
       let nearestStep = primary.steps[0];
@@ -1041,23 +1498,42 @@ export async function fetchRealRoadRoute(
     // Enrich ALL discovered attractions with route metrics so user can browse & select any spot cleanly
     const corridorAligned = alignAttractionsAlongRoute(realAttractions, baseline.path, origin, destination);
     const corridorIds = new Set(corridorAligned.map((p) => p.id));
-    const discoveredAttractions: TouristAttraction[] = [
+    const discoveredAttractionsRaw: TouristAttraction[] = [
       ...corridorAligned,
       ...enrichOrderedStopsAlongPath(
         realAttractions.filter((p) => !corridorIds.has(p.id)),
-        baseline.path
-      ).map((p) => ({ ...p, stopOrder: undefined })),
+        baseline.path,
+        undefined,
+        origin
+      ).map((p) => ({
+        ...p,
+        stopOrder: undefined,
+        distanceFromStartKm: parseFloat(getDistanceKm(origin, p.coords).toFixed(1)),
+      })),
     ].slice(0, 14);
+
+    // Measure accurate real-road driving distance in km from starting point to each attraction
+    const discoveredAttractions = await enrichAttractionsWithRoadDistanceFromOrigin(
+      origin,
+      discoveredAttractionsRaw
+    );
 
     // Select user-chosen attractions, or auto-select up to 8 easiest on-corridor stops to cover maximum tourist attractions
     let activeStops: TouristAttraction[] = [];
     if (customWaypoint && customAttraction) {
-      activeStops = [customAttraction];
+      const matched = discoveredAttractions.find((p) => p.id === customAttraction.id);
+      if (matched) {
+        activeStops = [matched];
+      } else {
+        const [enrichedCustom] = await enrichAttractionsWithRoadDistanceFromOrigin(origin, [customAttraction]);
+        activeStops = [enrichedCustom || customAttraction];
+      }
     } else if (Array.isArray(selectedAttractionIds)) {
       const selectedSet = new Set(selectedAttractionIds);
       activeStops = discoveredAttractions.filter((poi) => selectedSet.has(poi.id));
     } else {
-      const easySource = corridorAligned.length > 0 ? corridorAligned : discoveredAttractions;
+      const easyCorridor = discoveredAttractions.filter((p) => corridorIds.has(p.id));
+      const easySource = easyCorridor.length > 0 ? easyCorridor : discoveredAttractions;
       activeStops = easySource.slice(0, Math.min(8, easySource.length));
     }
 
@@ -1179,7 +1655,7 @@ export async function fetchRealRoadRoute(
         if (stopsForRoute.length === 0) {
           opt.touristAttractions = [];
         } else if (!opt.touristAttractions || opt.touristAttractions.length === 0) {
-          opt.touristAttractions = enrichOrderedStopsAlongPath(stopsForRoute, opt.path);
+          opt.touristAttractions = enrichOrderedStopsAlongPath(stopsForRoute, opt.path, undefined, origin);
         }
         return scoreTouristEase(opt, stopsForRoute.length);
       });
@@ -1513,121 +1989,78 @@ export async function fetchRealRoadRoute(
     }
   }
 
-  // ---------------- EMERGENCY MODE (Strictly Least Time-Consuming Route + Crash/Surge Auto-Detour) ----------------
+  // ---------------- EMERGENCY MODE (All Routes & Shortcuts Live Traffic -> Fastest & Least Congested) ----------------
   if (mode === 'emergency') {
-    const [realHospitals, emergencyRes, shortestRefRoutes, bypassRes, tollFreeBypassRes, ecoBypassRoutes] =
-      await Promise.all([
-        fetchRealHospitals({ lat: midLat, lng: midLng }),
-        computeSingleEngineRoute({ origin, destination, avoidHighways: false, avoidTolls: false, trafficAware: true }),
-        queryGoogleComputeRoutes({
-          origin,
-          destination,
-          avoidHighways: false,
-          avoidTolls: false,
-          trafficAware: true,
-          referenceRoute: 'SHORTER_DISTANCE',
-          computeAlternatives: false,
-        }),
-        computeSingleEngineRoute({ origin, destination, avoidHighways: true, avoidTolls: false, trafficAware: true }),
-        computeSingleEngineRoute({ origin, destination, avoidHighways: false, avoidTolls: true, trafficAware: true }),
-        queryGoogleComputeRoutes({
-          origin,
-          destination,
-          avoidHighways: false,
-          avoidTolls: false,
-          trafficAware: true,
-          referenceRoute: 'FUEL_EFFICIENT',
-          computeAlternatives: false,
-        }),
-      ]);
+    const odKey = getOdCacheKey(origin, destination);
+    const viaPts = buildCorridorViaPoints(origin, destination);
 
-    const rawCandidates: RouteOption[] = [];
+    const [
+      realHospitals,
+      emergencyRes,
+      shortestRefRoutes,
+      bypassRes,
+      tollFreeBypassRes,
+      localShortcutRes,
+      leftShortcutRes,
+      rightShortcutRes,
+      tightCutRes,
+    ] = await Promise.all([
+      fetchRealHospitals({ lat: midLat, lng: midLng }),
+      computeSingleEngineRoute({ origin, destination, avoidHighways: false, avoidTolls: false, trafficAware: true }),
+      queryGoogleComputeRoutes({
+        origin,
+        destination,
+        avoidHighways: false,
+        avoidTolls: false,
+        trafficAware: true,
+        referenceRoute: 'SHORTER_DISTANCE',
+        computeAlternatives: false,
+      }),
+      computeSingleEngineRoute({ origin, destination, avoidHighways: true, avoidTolls: false, trafficAware: true }),
+      computeSingleEngineRoute({ origin, destination, avoidHighways: false, avoidTolls: true, trafficAware: true }),
+      computeSingleEngineRoute({ origin, destination, avoidHighways: true, avoidTolls: true, trafficAware: true }),
+      computeSingleEngineRoute({
+        origin,
+        destination,
+        viaWaypoints: [viaPts.leftShortcut],
+        avoidHighways: false,
+        avoidTolls: false,
+        trafficAware: true,
+      }),
+      computeSingleEngineRoute({
+        origin,
+        destination,
+        viaWaypoints: [viaPts.rightShortcut],
+        avoidHighways: false,
+        avoidTolls: false,
+        trafficAware: true,
+      }),
+      computeSingleEngineRoute({
+        origin,
+        destination,
+        viaWaypoints: [viaPts.tightLeftCut],
+        avoidHighways: true,
+        avoidTolls: false,
+        trafficAware: true,
+      }),
+    ]);
 
-    if (emergencyRes.source === 'modern' && emergencyRes.modernRoutes) {
-      const combinedEntries: Array<{ gRoute: google.maps.routes.Route; isLive: boolean }> = [
-        ...emergencyRes.modernRoutes.map((gRoute) => ({ gRoute, isLive: emergencyRes.isLiveTraffic ?? true })),
-        ...(shortestRefRoutes?.routes || []).map((gRoute) => ({
-          gRoute,
-          isLive: shortestRefRoutes?.isLiveTraffic ?? true,
-        })),
-        ...(ecoBypassRoutes?.routes || []).map((gRoute) => ({
-          gRoute,
-          isLive: ecoBypassRoutes?.isLiveTraffic ?? true,
-        })),
-      ];
-      combinedEntries.forEach(({ gRoute, isLive }, idx) => {
-        rawCandidates.push(
-          parseModernGoogleRoute(
-            gRoute,
-            `emergency-modern-${idx}`,
-            'Emergency Candidate',
-            'emergency',
-            idx === 0,
-            '',
-            0,
-            95,
-            70,
-            origin,
-            '⚡ Fastest Route',
-            null,
-            realHospitals,
-            isLive
-          )
-        );
-      });
-    } else if (emergencyRes.source === 'legacy' && emergencyRes.legacyResult) {
-      emergencyRes.legacyResult.routes.forEach((gRoute, idx) => {
-        rawCandidates.push(
-          parseGoogleRoute(
-            gRoute,
-            `emergency-legacy-${idx}`,
-            'Emergency Candidate',
-            'emergency',
-            idx === 0,
-            '',
-            0,
-            95,
-            70,
-            '⚡ Fastest Route',
-            null,
-            realHospitals
-          )
-        );
-      });
-    } else if (emergencyRes.source === 'osrm' && emergencyRes.osrmRoutes) {
-      emergencyRes.osrmRoutes.forEach((osrmR, idx) => {
-        rawCandidates.push(
-          parseOsrmRoute(
-            osrmR,
-            `emergency-osrm-${idx}`,
-            'Emergency Candidate',
-            'emergency',
-            idx === 0,
-            '',
-            0,
-            95,
-            70,
-            origin,
-            '⚡ Fastest Route',
-            null,
-            realHospitals
-          )
-        );
-      });
-    }
+    const rawCandidates: Array<{ opt: RouteOption; isShortcutSource: boolean }> = [];
 
-    // Evaluate highway-free and toll-free arterial bypass candidates in parallel in case they avoid traffic jams
-    const pushEmergencyBypassResult = (
+    const appendEmergencyBatch = (
       res: Awaited<ReturnType<typeof computeSingleEngineRoute>>,
-      tag: string
+      tag: string,
+      isShortcutSource: boolean,
+      stepLabel: string
     ) => {
       if (res.source === 'modern' && res.modernRoutes) {
         res.modernRoutes.forEach((gRoute, idx) => {
-          rawCandidates.push(
-            parseModernGoogleRoute(
+          rawCandidates.push({
+            isShortcutSource,
+            opt: parseModernGoogleRoute(
               gRoute,
               `emergency-${tag}-mod-${idx}`,
-              'Emergency Bypass Detour',
+              isShortcutSource ? 'Emergency Shortcut Candidate' : 'Emergency Corridor Candidate',
               'emergency',
               false,
               '',
@@ -1635,88 +2068,141 @@ export async function fetchRealRoadRoute(
               96,
               72,
               origin,
-              '⚡ Fast Bypass Detour',
+              stepLabel,
               null,
               realHospitals,
               res.isLiveTraffic ?? true
-            )
-          );
+            ),
+          });
         });
       } else if (res.source === 'legacy' && res.legacyResult) {
         res.legacyResult.routes.forEach((gRoute, idx) => {
-          rawCandidates.push(
-            parseGoogleRoute(
+          rawCandidates.push({
+            isShortcutSource,
+            opt: parseGoogleRoute(
               gRoute,
               `emergency-${tag}-leg-${idx}`,
-              'Emergency Bypass Detour',
+              isShortcutSource ? 'Emergency Shortcut Candidate' : 'Emergency Corridor Candidate',
               'emergency',
               false,
               '',
               0,
               96,
               72,
-              '⚡ Fast Bypass Detour',
+              stepLabel,
               null,
               realHospitals
-            )
-          );
+            ),
+          });
+        });
+      } else if (res.source === 'osrm' && res.osrmRoutes) {
+        res.osrmRoutes.forEach((osrmR, idx) => {
+          rawCandidates.push({
+            isShortcutSource,
+            opt: parseOsrmRoute(
+              osrmR,
+              `emergency-${tag}-osrm-${idx}`,
+              isShortcutSource ? 'Emergency Shortcut Candidate' : 'Emergency Corridor Candidate',
+              'emergency',
+              false,
+              '',
+              0,
+              96,
+              72,
+              origin,
+              stepLabel,
+              null,
+              realHospitals
+            ),
+          });
         });
       }
     };
 
-    pushEmergencyBypassResult(bypassRes, 'bypass');
-    pushEmergencyBypassResult(tollFreeBypassRes, 'tfbypass');
+    appendEmergencyBatch(emergencyRes, 'main', false, '⚡ Fastest Route');
+    if (shortestRefRoutes?.routes && shortestRefRoutes.routes.length > 0) {
+      shortestRefRoutes.routes.forEach((gRoute, idx) => {
+        rawCandidates.push({
+          isShortcutSource: true,
+          opt: parseModernGoogleRoute(
+            gRoute,
+            `emergency-shortref-${idx}`,
+            'Direct Shortcut Corridor',
+            'emergency',
+            false,
+            '',
+            0,
+            95,
+            70,
+            origin,
+            '⚡ Direct Shortcut',
+            null,
+            realHospitals,
+            shortestRefRoutes.isLiveTraffic
+          ),
+        });
+      });
+    }
+    appendEmergencyBatch(bypassRes, 'bypass', true, '⚡ Surface Bypass');
+    appendEmergencyBatch(tollFreeBypassRes, 'tfbypass', false, '⚡ Fast Arterial');
+    appendEmergencyBatch(localShortcutRes, 'localcut', true, '⚡ Urban Cut-Through');
+    appendEmergencyBatch(leftShortcutRes, 'leftcut', true, '⚡ Parallel Shortcut');
+    appendEmergencyBatch(rightShortcutRes, 'rightcut', true, '⚡ Alternate Shortcut');
+    appendEmergencyBatch(tightCutRes, 'tightcut', true, '⚡ Inner Shortcut');
 
-    const rankEmergencyCandidates = (candidates: RouteOption[]): RouteOption[] => {
+    const rankEmergencyCandidates = (
+      candidates: Array<{ opt: RouteOption; isShortcutSource: boolean }>
+    ): RouteOption[] => {
       if (candidates.length === 0) return [];
 
-      // Keep fastest, cleanest copy first before deduplicating near-identical corridors
+      // Keep fastest, cleanest version of any duplicate corridor first
       const preSorted = [...candidates].sort((a, b) => {
-        const durDiff = (a.durationSeconds ?? a.durationMinutes * 60) - (b.durationSeconds ?? b.durationMinutes * 60);
+        const durDiff =
+          (a.opt.durationSeconds ?? a.opt.durationMinutes * 60) -
+          (b.opt.durationSeconds ?? b.opt.durationMinutes * 60);
         if (Math.abs(durDiff) > 20) return durDiff;
-        return (b.clearTrafficPercent ?? 90) - (a.clearTrafficPercent ?? 90);
+        return (b.opt.clearTrafficPercent ?? 90) - (a.opt.clearTrafficPercent ?? 90);
       });
 
-      const unique: RouteOption[] = [];
-      const seenKeys = new Set<string>();
+      const unique: Array<{ opt: RouteOption; isShortcutSource: boolean }> = [];
       for (const cand of preSorted) {
-        const midPt = cand.path[Math.floor(cand.path.length / 2)] || origin;
-        const key = `${cand.distanceKm.toFixed(1)}-${cand.durationMinutes}-${midPt.lat.toFixed(3)},${midPt.lng.toFixed(3)}`;
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
+        if (!unique.some((u) => areRoutesCorridorSimilar(u.opt, cand.opt))) {
           unique.push(cand);
         }
       }
 
-      const minDist = Math.min(...unique.map((r) => r.distanceKm));
+      const minDist = Math.min(...unique.map((c) => c.opt.distanceKm));
       const anyAlternateBlockedOrSurging = unique.some(
-        (r) => r.hasCrashOrClosure || r.trafficLevel === 'heavy' || r.trafficLevel === 'congested'
+        (c) => c.opt.hasCrashOrClosure || c.opt.trafficLevel === 'heavy' || c.opt.trafficLevel === 'congested'
       );
 
       const scored = unique
-        .map((r) => {
+        .map((c) => {
+          const r = c.opt;
           const metrics = measureRouteCongestion(r);
           const devPct = r.deviationPercent ?? 15;
           const turns = r.turnCount ?? r.steps.length;
           const durationSec = r.durationSeconds ?? r.durationMinutes * 60;
 
-          // Tie-breaker score used when routes have practically equal ETA: strongly favors low traffic
+          // Strong tie-break toward highest % green clear flow and zero jam when ETA is close
           const tieBreakPenalty =
-            (100 - metrics.clearPct) * 2.2 +
-            metrics.delayMins * 7.0 +
-            metrics.jamShare * 130 +
+            (100 - metrics.clearPct) * 2.4 +
+            metrics.delayMins * 7.5 +
+            metrics.jamShare * 140 +
             metrics.slowShare * 28 +
-            (r.distanceKm - minDist) * 3.0 +
-            devPct * 0.2 +
-            turns * 0.18;
+            (r.distanceKm - minDist) * 2.5 +
+            devPct * 0.15 +
+            turns * 0.14;
 
           return {
             route: r,
+            isShortcutSource: c.isShortcutSource,
             segs: metrics.segs,
             durationSec,
             tieBreakPenalty,
             clearPct: metrics.clearPct,
             delayMins: metrics.delayMins,
+            isLowTraffic: metrics.isLowTraffic,
             devPct,
             turns,
           };
@@ -1726,19 +2212,20 @@ export async function fetchRealRoadRoute(
           const blockedDiff = (a.route.hasCrashOrClosure ? 1 : 0) - (b.route.hasCrashOrClosure ? 1 : 0);
           if (blockedDiff !== 0) return blockedDiff;
 
-          // 2. Strictly pick the LEAST time-consuming route FIRST; if within ~35s, prefer clearer low-traffic corridor
+          // 2. Strictly pick the LEAST time-consuming route FIRST; within ~40s prefer clearest low-congestion road
           const secDiff = a.durationSec - b.durationSec;
-          if (Math.abs(secDiff) > 35) {
+          if (Math.abs(secDiff) > 40) {
             return secDiff;
           }
 
-          // 3. Within practically tied ETA (~35s), prefer green/yellow least congested corridor
+          // 3. Within practically tied ETA (~40s), prefer least-congested (highest % clear, lowest delay)
           return a.tieBreakPenalty - b.tieBreakPenalty;
         });
 
-      return scored.slice(0, 3).map((item, idx) => {
+      const scannedCount = unique.length;
+      return scored.slice(0, 4).map((item, idx) => {
         const r = item.route;
-        const isShortest = r.distanceKm <= minDist + 0.2;
+        const isShortest = r.distanceKm <= minDist + 0.25;
         const isFirst = idx === 0;
         const delayText =
           r.trafficDataSource === 'estimated'
@@ -1747,26 +2234,30 @@ export async function fetchRealRoadRoute(
             ? '0m live traffic delay'
             : `+${item.delayMins}m live delay`;
 
-        let title = 'Alternative Emergency Corridor';
+        let title = 'Fast Alternative Corridor';
         if (isFirst) {
           if (anyAlternateBlockedOrSurging && !r.hasCrashOrClosure) {
-            title = 'Fastest Auto-Detour (Least Time)';
+            title = item.isShortcutSource
+              ? 'Fastest Least-Congested Shortcut (Auto-Detour)'
+              : 'Fastest Auto-Detour (Least Time)';
+          } else if (isShortest && item.isShortcutSource) {
+            title = 'Fastest Shortcut & Least Congested';
+          } else if (isShortest) {
+            title = 'Fastest & Shortest Possible Route';
           } else {
-            title = isShortest
-              ? 'Fastest & Shortest Possible Route'
-              : 'Fastest Possible Route (Least Time)';
+            title = 'Fastest Least-Congested Route';
           }
         } else if (r.hasCrashOrClosure) {
           title = 'Crash / Closure Advisory Corridor';
-        } else if (isShortest) {
-          title = 'Shortest Direct Path (Slower ETA)';
+        } else if (item.isShortcutSource || isShortest) {
+          title = item.isLowTraffic ? 'Low-Congestion Shortcut' : 'Direct Shortcut Corridor';
         } else if (r.trafficLevel === 'congested' || r.trafficLevel === 'heavy') {
           title = 'Congested Standard Arterial';
         } else {
-          title = 'Low-Congestion Alternative Corridor';
+          title = 'Low-Congestion Fast Alternative';
         }
 
-        const summary = `${item.clearPct}% clear roads • ${delayText} • ${r.distanceKm} km (${item.devPct}% deviation, ${item.turns} turns)`;
+        const summary = `${item.clearPct}% clear roads • ${delayText} • ${r.distanceKm} km (${item.turns} turns) • Live traffic scanned (${scannedCount} routes)`;
 
         return {
           ...r,
@@ -1785,13 +2276,25 @@ export async function fetchRealRoadRoute(
 
     const rankedEmergencyRoutes = rankEmergencyCandidates(rawCandidates);
     if (rankedEmergencyRoutes.length > 0) {
+      emergencyPickedRouteCache.set(odKey, rankedEmergencyRoutes[0]);
       return { routes: rankedEmergencyRoutes, incidents: extractLiveTrafficIncidents(rankedEmergencyRoutes) };
     }
   }
 
-  // ---------------- COMMUTER MODE (Single Best Low-Congestion, Cost-Effective, Wide & Good Roads, Well-Lit) ----------------
+  // ---------------- COMMUTER MODE (Single Best Distinct Low-Congestion, Cost-Effective, Wide & Good Roads, Well-Lit) ----------------
   if (mode === 'commuter') {
-    const [optimalTrafficRes, fuelEfficientRefRoutes, litBoulevardRes, tollFreeCommuterRes] = await Promise.all([
+    const odKey = getOdCacheKey(origin, destination);
+    const viaPts = buildCorridorViaPoints(origin, destination);
+
+    const [
+      optimalTrafficRes,
+      fuelEfficientRefRoutes,
+      litBoulevardRes,
+      tollFreeCommuterRes,
+      leftBoulevardRes,
+      rightBoulevardRes,
+      shortestRefForEmergencyCheck,
+    ] = await Promise.all([
       computeSingleEngineRoute({ origin, destination, avoidTolls: false, trafficAware: true }),
       queryGoogleComputeRoutes({
         origin,
@@ -1814,6 +2317,31 @@ export async function fetchRealRoadRoute(
         avoidTolls: true,
         avoidHighways: false,
         trafficAware: true,
+      }),
+      computeSingleEngineRoute({
+        origin,
+        destination,
+        viaWaypoints: [viaPts.leftShortcut],
+        avoidTolls: true,
+        avoidHighways: false,
+        trafficAware: true,
+      }),
+      computeSingleEngineRoute({
+        origin,
+        destination,
+        viaWaypoints: [viaPts.rightShortcut],
+        avoidTolls: true,
+        avoidHighways: false,
+        trafficAware: true,
+      }),
+      queryGoogleComputeRoutes({
+        origin,
+        destination,
+        avoidTolls: false,
+        avoidHighways: false,
+        trafficAware: true,
+        referenceRoute: 'SHORTER_DISTANCE',
+        computeAlternatives: false,
       }),
     ]);
 
@@ -1939,6 +2467,8 @@ export async function fetchRealRoadRoute(
     appendCommuterRes(optimalTrafficRes, 'opt', 'optimal', false, '⛽ Cost-Effective & Wide Road', 95, 75);
     appendCommuterRes(litBoulevardRes, 'lit', 'lit', true, '🛣️ Wide Well-Lit Arterial', 98, 78);
     appendCommuterRes(tollFreeCommuterRes, 'tf', 'optimal', false, '⛽ Smooth Low-Traffic Corridor', 96, 76);
+    appendCommuterRes(leftBoulevardRes, 'leftblvd', 'lit', false, '🛣️ Wide Alternate Corridor', 96, 77);
+    appendCommuterRes(rightBoulevardRes, 'rightblvd', 'lit', false, '🛣️ Well-Lit Alternate Road', 96, 77);
 
     if (fuelEfficientRefRoutes?.routes && fuelEfficientRefRoutes.routes.length > 0) {
       fuelEfficientRefRoutes.routes.forEach((gRoute, idx) => {
@@ -1966,7 +2496,42 @@ export async function fetchRealRoadRoute(
       });
     }
 
-    // Deduplicate & select strictly the single #1 lowest-congestion (mostly green/yellow), cost-effective route on good, wide roads
+    // Parse SHORTER_DISTANCE option strictly to identify Emergency Mode's fastest/shortest corridor if not cached yet
+    const emergencyProbeOptions: RouteOption[] = rawCommuterCandidates.map((c) => c.opt);
+    if (shortestRefForEmergencyCheck?.routes && shortestRefForEmergencyCheck.routes.length > 0) {
+      shortestRefForEmergencyCheck.routes.forEach((gRoute, idx) => {
+        emergencyProbeOptions.push(
+          parseModernGoogleRoute(
+            gRoute,
+            `emergency-probe-${idx}`,
+            'Emergency Reference',
+            'emergency',
+            false,
+            '',
+            0,
+            95,
+            70,
+            origin,
+            '⚡',
+            null,
+            undefined,
+            shortestRefForEmergencyCheck.isLiveTraffic
+          )
+        );
+      });
+    }
+
+    const cachedEmergencyWinner = emergencyPickedRouteCache.get(odKey);
+    const inferredEmergencyWinner =
+      cachedEmergencyWinner ||
+      [...emergencyProbeOptions].sort((a, b) => {
+        const blk = (a.hasCrashOrClosure ? 1 : 0) - (b.hasCrashOrClosure ? 1 : 0);
+        if (blk !== 0) return blk;
+        return (a.durationSeconds ?? a.durationMinutes * 60) - (b.durationSeconds ?? b.durationMinutes * 60);
+      })[0];
+
+    // Deduplicate & select the single #1 lowest-congestion, cost-effective, wide, well-lit route
+    // that follows a DIFFERENT corridor from Emergency Mode's fastest/shortcut route
     const preSortedCommuters = [...rawCommuterCandidates].sort((a, b) => {
       const ma = measureRouteCongestion(a.opt);
       const mb = measureRouteCongestion(b.opt);
@@ -1974,12 +2539,8 @@ export async function fetchRealRoadRoute(
     });
 
     const uniqueCommuters: Array<{ opt: RouteOption; flavor: 'optimal' | 'eco' | 'lit' }> = [];
-    const seenCommuterKeys = new Set<string>();
     for (const item of preSortedCommuters) {
-      const midPt = item.opt.path[Math.floor(item.opt.path.length / 2)] || origin;
-      const key = `${item.opt.distanceKm.toFixed(1)}-${item.opt.durationMinutes}-${midPt.lat.toFixed(3)},${midPt.lng.toFixed(3)}`;
-      if (!seenCommuterKeys.has(key)) {
-        seenCommuterKeys.add(key);
+      if (!uniqueCommuters.some((u) => areRoutesCorridorSimilar(u.opt, item.opt))) {
         uniqueCommuters.push(item);
       }
     }
@@ -2007,7 +2568,12 @@ export async function fetchRealRoadRoute(
           const costPenalty = (fuelCost - minFuelCost) * 16 + r.distanceKm * 0.18;
           const roadQualityPenalty = (98 - roadScore) * 1.1;
           const lightingBonus = (litScore - 90) * 0.5;
-          const commuterPenalty = congestionPenalty + costPenalty + roadQualityPenalty - lightingBonus;
+          const ecoBonus = item.flavor === 'eco' || item.flavor === 'lit' ? 4 : 0;
+          const commuterPenalty = congestionPenalty + costPenalty + roadQualityPenalty - lightingBonus - ecoBonus;
+
+          const isDistinctFromEmergency = inferredEmergencyWinner
+            ? !areRoutesCorridorSimilar(r, inferredEmergencyWinner)
+            : true;
 
           return {
             item,
@@ -2020,14 +2586,19 @@ export async function fetchRealRoadRoute(
             roadScore,
             isCleanGreenYellow,
             isMostlyGreenOrYellow,
+            isDistinctFromEmergency,
           };
         })
         .sort((a, b) => a.commuterPenalty - b.commuterPenalty);
 
-      const ultraClear = scoredCommuters.filter((c) => c.isCleanGreenYellow);
-      const greenOrYellow = scoredCommuters.filter((c) => c.isMostlyGreenOrYellow);
+      // Prefer a genuinely distinct corridor from Emergency Mode whenever available
+      const distinctPool = scoredCommuters.filter((c) => c.isDistinctFromEmergency);
+      const basePool = distinctPool.length > 0 ? distinctPool : scoredCommuters;
+
+      const ultraClear = basePool.filter((c) => c.isCleanGreenYellow);
+      const greenOrYellow = basePool.filter((c) => c.isMostlyGreenOrYellow);
       const commuterPool =
-        ultraClear.length > 0 ? ultraClear : greenOrYellow.length > 0 ? greenOrYellow : scoredCommuters;
+        ultraClear.length > 0 ? ultraClear : greenOrYellow.length > 0 ? greenOrYellow : basePool;
       const best = commuterPool[0];
       const { opt } = best.item;
       const delayTxt =
@@ -2060,27 +2631,37 @@ export async function fetchRealRoadRoute(
   }
 
   // ---------------- GEOGRAPHIC ROAD MODEL FALLBACK (OFFLINE) ----------------
-  const fallbackDist = parseFloat((directDistKm * 1.3).toFixed(1));
+  const fallbackDist =
+    mode === 'emergency'
+      ? parseFloat((directDistKm * 1.15).toFixed(1))
+      : parseFloat((directDistKm * 1.32).toFixed(1));
   const avgSpeedKmH = fallbackDist < 10 ? 30 : fallbackDist < 50 ? 55 : 85;
   const fallbackDur = Math.max(3, Math.round((fallbackDist / avgSpeedKmH) * 60));
 
-  const fallbackBasePath = [origin, { lat: midLat + 0.002, lng: midLng - 0.002 }, destination];
+  const fallbackBasePath =
+    mode === 'emergency'
+      ? [origin, { lat: midLat + 0.0008, lng: midLng - 0.0008 }, destination]
+      : mode === 'commuter'
+      ? [origin, { lat: midLat - 0.0038, lng: midLng + 0.0038 }, destination]
+      : [origin, { lat: midLat + 0.002, lng: midLng - 0.002 }, destination];
   let fallbackAttractions: TouristAttraction[] | undefined;
   let fallbackDiscovered: TouristAttraction[] | undefined;
   let fallbackPath = fallbackBasePath;
 
   if (mode === 'tourist') {
-    const discovered = alignAttractionsAlongRoute(
+    const discoveredRaw = alignAttractionsAlongRoute(
       await fetchRealTouristAttractions(origin, destination, fallbackBasePath),
       fallbackBasePath,
       origin,
       destination
     );
+    const discovered = await enrichAttractionsWithRoadDistanceFromOrigin(origin, discoveredRaw);
     fallbackDiscovered = discovered;
 
     let picked: TouristAttraction[];
     if (customAttraction) {
-      picked = [customAttraction];
+      const matched = discovered.find((p) => p.id === customAttraction.id);
+      picked = [matched || customAttraction];
     } else if (Array.isArray(selectedAttractionIds)) {
       const selSet = new Set(selectedAttractionIds);
       picked = discovered.filter((poi) => selSet.has(poi.id));
@@ -2092,7 +2673,8 @@ export async function fetchRealRoadRoute(
     if (ordered.length > 0) {
       fallbackPath = [origin, ...ordered.map((s) => s.coords), destination];
     }
-    fallbackAttractions = ordered.length > 0 ? enrichOrderedStopsAlongPath(ordered, fallbackPath) : [];
+    fallbackAttractions =
+      ordered.length > 0 ? enrichOrderedStopsAlongPath(ordered, fallbackPath, undefined, origin) : [];
   }
 
   const fallbackFuel = parseFloat((fallbackDist * 0.072).toFixed(2));
@@ -2528,12 +3110,16 @@ export function alignAttractionsAlongRoute(
       }
 
       const onRouteKm = parseFloat(cumDistKm[bestIdx].toFixed(1));
+      const directKm = parseFloat(getDistanceKm(origin, coords).toFixed(1));
       const onRoutePercent = Math.round((cumDistKm[bestIdx] / totalRouteKm) * 100);
       const detourMeters = Math.round(bestDistKm * 1000);
+      const distanceFromStartKm =
+        bestDistKm <= 0.25 ? parseFloat(Math.max(onRouteKm, directKm).toFixed(1)) : directKm;
 
       return {
         ...poi,
         onRouteKm,
+        distanceFromStartKm,
         onRoutePercent,
         detourMeters,
       };
@@ -2630,11 +3216,24 @@ export function optimizeAttractionStopOrder(
  */
 export function enrichOrderedStopsAlongPath(
   orderedStops: TouristAttraction[],
-  routePath: Coordinates[]
+  routePath: Coordinates[],
+  legDistancesFromStartKm?: number[],
+  origin?: Coordinates
 ): TouristAttraction[] {
   if (!orderedStops || orderedStops.length === 0) return [];
+  const startCoord = origin || (routePath && routePath.length > 0 ? routePath[0] : undefined);
   if (!routePath || routePath.length < 2) {
-    return orderedStops.map((poi, idx) => ({ ...poi, stopOrder: idx + 1 }));
+    return orderedStops.map((poi, idx) => {
+      const directKm = startCoord ? parseFloat(getDistanceKm(startCoord, poi.coords).toFixed(1)) : poi.onRouteKm;
+      const legKm = legDistancesFromStartKm?.[idx];
+      const distKm = typeof legKm === 'number' ? legKm : directKm;
+      return {
+        ...poi,
+        onRouteKm: distKm,
+        distanceFromStartKm: distKm,
+        stopOrder: idx + 1,
+      };
+    });
   }
 
   const cumDistKm: number[] = [0];
@@ -2664,9 +3263,27 @@ export function enrichOrderedStopsAlongPath(
       }
     }
 
+    const polyKm = parseFloat(cumDistKm[bestIdx].toFixed(1));
+    const directKm = startCoord ? parseFloat(getDistanceKm(startCoord, poi.coords).toFixed(1)) : 0;
+    const legKm = legDistancesFromStartKm?.[stopIdx];
+    const hasLegKm = typeof legKm === 'number' && legKm > 0;
+    const hasMeasuredOriginRoadKm =
+      typeof poi.distanceFromStartKm === 'number' &&
+      Number.isFinite(poi.distanceFromStartKm) &&
+      poi.distanceFromStartKm > 0;
+
+    // Preserve accurate direct road distance from starting point (`RouteMatrix` / `DistanceMatrix`)
+    // rather than overwriting Stop #2+ with cumulative multi-stop loop distance
+    const resolvedFromStartKm = hasMeasuredOriginRoadKm
+      ? parseFloat(Math.max(poi.distanceFromStartKm!, directKm).toFixed(1))
+      : orderedStops.length === 1 && hasLegKm
+      ? parseFloat(Math.max(legKm!, directKm).toFixed(1))
+      : parseFloat(Math.max(polyKm, directKm).toFixed(1));
+
     return {
       ...poi,
-      onRouteKm: parseFloat(cumDistKm[bestIdx].toFixed(1)),
+      onRouteKm: hasLegKm ? legKm : polyKm,
+      distanceFromStartKm: resolvedFromStartKm,
       onRoutePercent: Math.round((cumDistKm[bestIdx] / totalRouteKm) * 100),
       detourMeters: Math.round(bestDistKm * 1000),
       stopOrder: stopIdx + 1,
@@ -2895,6 +3512,7 @@ async function fetchGooglePlacesAlongCorridor(
       detourMeters: Math.round(detourKm * 1000),
       onRoutePercent: Math.max(1, Math.min(99, Math.round(t * 100))),
       onRouteKm: parseFloat((Math.max(0, Math.min(1, t)) * directDistKm).toFixed(1)),
+      distanceFromStartKm: parseFloat(getDistanceKm(origin, coords).toFixed(1)),
     };
 
     // Fame + Quality + Corridor proximity score
@@ -3019,6 +3637,7 @@ out center 50;
         detourMeters: Math.round(detourKm * 1000),
         onRoutePercent: Math.max(1, Math.min(99, Math.round(t * 100))),
         onRouteKm: parseFloat((Math.max(0, Math.min(1, t)) * directDistKm).toFixed(1)),
+        distanceFromStartKm: parseFloat(getDistanceKm(origin, coords).toFixed(1)),
       };
 
       const score = (hasNotableWiki ? 40 : 15) - detourKm * 6;

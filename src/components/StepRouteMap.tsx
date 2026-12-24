@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Map as GoogleMap, AdvancedMarker, InfoWindow, useMap, useAdvancedMarkerRef } from '@vis.gl/react-google-maps';
 import { RouteOption, RouteStep, Coordinates, TravelModeId, TouristAttraction } from '../types.ts';
-import { getDistanceKm, buildTrafficSegmentsFromRoute } from '../services/routingService.ts';
+import { getDistanceKm, buildTrafficSegmentsFromRoute, getAttractionDistanceFromStartKm } from '../services/routingService.ts';
 import { Navigation, MapPin, Eye, Check, ZoomIn, ZoomOut, RotateCcw } from 'lucide-react';
 
 interface StepRouteMapProps {
@@ -14,6 +14,56 @@ interface StepRouteMapProps {
   gpsHeading?: number | null;
   isGpsLive?: boolean;
 }
+
+// Live Google Maps road-level TrafficLayer on the embedded step map
+const StepMapTrafficLayer: React.FC = () => {
+  const map = useMap('step-route-map') || useMap();
+  const layerRef = useRef<google.maps.TrafficLayer | null>(null);
+
+  useEffect(() => {
+    if (!map) return;
+    let cancelled = false;
+
+    const attach = async () => {
+      try {
+        let TrafficLayerCtor = (window as any).google?.maps?.TrafficLayer as
+          | (new () => google.maps.TrafficLayer)
+          | undefined;
+        if (!TrafficLayerCtor && typeof (window as any).google?.maps?.importLibrary === 'function') {
+          const mapsLib = (await (window as any).google.maps.importLibrary('maps')) as google.maps.MapsLibrary;
+          TrafficLayerCtor = mapsLib.TrafficLayer;
+        }
+        if (cancelled || !TrafficLayerCtor) return;
+        if (!layerRef.current) {
+          layerRef.current = new TrafficLayerCtor();
+        }
+        layerRef.current.setMap(map);
+      } catch (err) {
+        console.warn('Unable to attach step map TrafficLayer:', err);
+      }
+    };
+
+    attach();
+
+    return () => {
+      cancelled = true;
+      if (layerRef.current) {
+        layerRef.current.setMap(null);
+      }
+    };
+  }, [map]);
+
+  useEffect(() => {
+    return () => {
+      if (layerRef.current) {
+        layerRef.current.setMap(null);
+        layerRef.current = null;
+      }
+    };
+  }, []);
+
+  return null;
+};
 
 // Traffic-colored Polyline renderer on the step Google Map (Red = Heavy, Yellow = Lesser, Green = No Traffic)
 const StepMapTrafficPolylines: React.FC<{ route: RouteOption }> = ({ route }) => {
@@ -48,19 +98,16 @@ const StepMapTrafficPolylines: React.FC<{ route: RouteOption }> = ({ route }) =>
 
     segments.forEach((seg, idx) => {
       if (seg.path.length < 2) return;
-      const strokeColor =
-        seg.speed === 'TRAFFIC_JAM'
-          ? '#ef4444'
-          : seg.speed === 'SLOW'
-          ? '#facc15'
-          : '#22c55e';
+      const isJam = seg.speed === 'TRAFFIC_JAM';
+      const isSlow = seg.speed === 'SLOW';
+      const strokeColor = isJam ? '#ef4444' : isSlow ? '#facc15' : '#22c55e';
       const segLine = new google.maps.Polyline({
         path: seg.path.map((p) => ({ lat: p.lat, lng: p.lng })),
         geodesic: true,
         strokeColor,
-        strokeOpacity: 0.96,
-        strokeWeight: 5,
-        zIndex: 2 + idx,
+        strokeOpacity: 0.97,
+        strokeWeight: isJam ? 6 : isSlow ? 5.5 : 5,
+        zIndex: (isJam ? 200 : isSlow ? 100 : 10) + idx,
       });
       segLine.setMap(map);
       polylinesRef.current.push(segLine);
@@ -239,8 +286,8 @@ export const StepRouteMap: React.FC<StepRouteMapProps> = ({
 
         <div className="flex items-center gap-2">
           <div className="hidden sm:flex items-center gap-2 text-[9px] font-semibold text-slate-300 bg-slate-900/90 px-2 py-0.5 rounded border border-slate-700">
-            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500 inline-block" /> Clear</span>
-            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-yellow-400 inline-block" /> Lesser</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-green-500 inline-block" /> Least</span>
+            <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-yellow-400 inline-block" /> Less Heavy</span>
             <span className="flex items-center gap-1"><span className="w-2 h-2 rounded-full bg-red-500 inline-block" /> Heavy</span>
           </div>
           <span className="text-[10px] text-emerald-400 font-medium px-2 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/20 flex items-center gap-1.5">
@@ -262,7 +309,10 @@ export const StepRouteMap: React.FC<StepRouteMapProps> = ({
           mapId="DEMO_MAP_ID"
           internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
         >
-          {/* Traffic-colored Google Map Route Polylines (strictly on active route) */}
+          {/* Live Google Maps road-level red/yellow/green traffic layer */}
+          <StepMapTrafficLayer />
+
+          {/* Traffic-colored Google Map Route Polylines */}
           {path.length > 1 && <StepMapTrafficPolylines route={route} />}
 
           {/* Camera sync controller */}
@@ -322,11 +372,13 @@ export const StepRouteMap: React.FC<StepRouteMapProps> = ({
 
           {/* Selected Tourist Mode Spots on Step Map */}
           {mode === 'tourist' &&
-            route.touristAttractions?.map((poi, idx) => (
+            route.touristAttractions?.map((poi, idx) => {
+              const distKm = getAttractionDistanceFromStartKm(poi, route.path?.[0]);
+              return (
               <AdvancedMarker
                 key={poi.id}
                 position={poi.coords}
-                title={`${poi.stopOrder ?? idx + 1}. ${poi.name}`}
+                title={`${poi.stopOrder ?? idx + 1}. ${poi.name}${distKm !== null ? ` • ${distKm.toFixed(1)} km from starting point` : ''}`}
                 zIndex={60}
                 onClick={() => {
                   setSelectedStep(null);
@@ -356,7 +408,8 @@ export const StepRouteMap: React.FC<StepRouteMapProps> = ({
                   </div>
                 </div>
               </AdvancedMarker>
-            ))}
+              );
+            })}
 
           {/* Live GPS / Simulated Driving Vehicle */}
           {carPosition && (
@@ -390,24 +443,32 @@ export const StepRouteMap: React.FC<StepRouteMapProps> = ({
           )}
 
           {/* Selected Tourist Spot InfoWindow */}
-          {selectedPoi && (
-            <InfoWindow
-              position={selectedPoi.coords}
-              onCloseClick={() => setSelectedPoi(null)}
-            >
-              <div className="p-1 max-w-[220px] text-slate-900">
-                <span className="text-[10px] font-bold text-amber-600 block uppercase">
-                  Selected Stop #{selectedPoi.stopOrder ?? 1} • {selectedPoi.category}
-                </span>
-                <p className="font-bold text-xs text-slate-900 leading-snug mt-0.5">
-                  {selectedPoi.name}
-                </p>
-                <p className="text-[10px] text-slate-600 mt-0.5 line-clamp-2">
-                  {selectedPoi.description}
-                </p>
-              </div>
-            </InfoWindow>
-          )}
+          {selectedPoi && (() => {
+            const distKm = getAttractionDistanceFromStartKm(selectedPoi, route.path?.[0]);
+            return (
+              <InfoWindow
+                position={selectedPoi.coords}
+                onCloseClick={() => setSelectedPoi(null)}
+              >
+                <div className="p-1 max-w-[230px] text-slate-900">
+                  <span className="text-[10px] font-bold text-amber-600 block uppercase">
+                    Selected Stop #{selectedPoi.stopOrder ?? 1} • {selectedPoi.category}
+                  </span>
+                  <p className="font-bold text-xs text-slate-900 leading-snug mt-0.5">
+                    {selectedPoi.name}
+                  </p>
+                  {distKm !== null && (
+                    <span className="inline-block text-xs font-extrabold text-sky-800 bg-sky-100 border border-sky-300 px-2 py-1 rounded-md mt-1.5">
+                      📍 {distKm.toFixed(1)} km from starting point
+                    </span>
+                  )}
+                  <p className="text-[10px] text-slate-600 mt-1 line-clamp-2">
+                    {selectedPoi.description}
+                  </p>
+                </div>
+              </InfoWindow>
+            );
+          })()}
         </GoogleMap>
 
         {/* Selected Step Banner Overlay */}

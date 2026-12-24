@@ -62,6 +62,7 @@ export interface TouristAttraction {
   bestTimeToVisit?: string;
   ticketInfo?: string;
   onRouteKm?: number;
+  distanceFromStartKm?: number;
   onRoutePercent?: number;
   detourMeters?: number;
   stopOrder?: number;
